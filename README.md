@@ -54,7 +54,7 @@ That opens the chat screen. Type `hello`, or tell it what to fix.
 
 **Warnings you may see:** the program is not signed yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
 
-**No release yet?** Downloads appear once a version tag (for example `v0.1.0`) is pushed, and then the `release` workflow builds all three. Until then, build from source (next section).
+**No download for the newest version yet?** Downloads appear once a version tag (for example `v0.2.0`) is pushed, and then the `release` workflow builds all three. Until then, build from source (next section).
 
 ## Build from source (for contributors)
 
