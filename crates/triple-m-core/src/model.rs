@@ -200,6 +200,18 @@ impl GeminiClient {
     pub fn new(api_key: String, model: String) -> Self {
         Self { api_key, model }
     }
+
+    fn chat(&self, request: &ChatRequest, json_mode: bool) -> Result<String, CoreError> {
+        let auth = format!("Bearer {}", self.api_key);
+        let headers = [("Authorization", auth.as_str())];
+        gemini_chat_with(
+            &self.model,
+            request,
+            json_mode,
+            std::time::Duration::from_secs(2),
+            |body| post("gemini", GEMINI_URL, &headers, body),
+        )
+    }
 }
 
 impl ModelClient for GeminiClient {
@@ -212,21 +224,88 @@ impl ModelClient for GeminiClient {
     }
 
     fn complete(&self, request: &ChatRequest) -> Result<String, CoreError> {
-        let body = openai_body(&self.model, request);
-        let auth = format!("Bearer {}", self.api_key);
-        let headers = [("Authorization", auth.as_str())];
-        let (status, text) = post("gemini", GEMINI_URL, &headers, &body)?;
-        if status != 200 {
-            return Err(CoreError::Model {
-                provider: "gemini".into(),
-                message: gemini_error_message(status, &text),
-            });
-        }
-        parse_openai_reply(&text).map_err(|message| CoreError::Model {
-            provider: "gemini".into(),
-            message,
-        })
+        self.chat(request, false)
     }
+
+    /// Agent steps: ask Gemini for a JSON object and keep reasoning low so short decisions do not
+    /// stall. Falls back cleanly on models that reject either setting.
+    fn complete_json(&self, request: &ChatRequest) -> Result<String, CoreError> {
+        self.chat(request, true)
+    }
+}
+
+fn is_gemini_key_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("api key")
+        || lower.contains("api_key_invalid")
+        || lower.contains("permission_denied")
+}
+
+fn is_thinking_unsupported(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("thinking") || lower.contains("reasoning")
+}
+
+fn gemini_chat_with(
+    model: &str,
+    request: &ChatRequest,
+    json_mode: bool,
+    retry_delay: std::time::Duration,
+    mut send: impl FnMut(&Value) -> Result<(u16, String), CoreError>,
+) -> Result<String, CoreError> {
+    let mut body = openai_body(model, request);
+    if json_mode {
+        body["response_format"] = json!({"type": "json_object"});
+        body["reasoning_effort"] = json!("low");
+    }
+    let mut send_with_503_retry = |payload: &Value| -> Result<(u16, String), CoreError> {
+        for attempt in 0..=2 {
+            let (status, text) = send(payload)?;
+            if status == 503 && attempt < 2 {
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+                continue;
+            }
+            return Ok((status, text));
+        }
+        unreachable!()
+    };
+
+    let (mut status, mut text) = send_with_503_retry(&body)?;
+    if json_mode && status == 400 && !is_gemini_key_error(&text) {
+        if body.get("reasoning_effort").is_some() && is_thinking_unsupported(&text) {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("reasoning_effort");
+            }
+            (status, text) = send_with_503_retry(&body)?;
+        }
+        if status == 400 && !is_gemini_key_error(&text) {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("response_format");
+                object.remove("reasoning_effort");
+            }
+            (status, text) = send_with_503_retry(&body)?;
+        }
+    }
+    if status != 200 {
+        return Err(CoreError::Model {
+            provider: "gemini".into(),
+            message: gemini_error_message(status, &text),
+        });
+    }
+    let reply = parse_openai_reply(&text).map_err(|message| CoreError::Model {
+        provider: "gemini".into(),
+        message,
+    })?;
+    if reply.trim().is_empty() {
+        return Err(CoreError::Model {
+            provider: "gemini".into(),
+            message: "Gemini returned an empty reply. Try again or use another GEMINI_MODEL."
+                .into(),
+        });
+    }
+    Ok(reply)
 }
 
 /// A plain sentence for a failed Gemini request, with the HTTP status and a short excerpt.
@@ -256,16 +335,44 @@ fn daily_tag(body: &str) -> &'static str {
     }
 }
 
+fn gemini_excerpt(body: &str) -> String {
+    let extracted = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or_else(|| v.pointer("/0/error/message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty());
+    let source = extracted.as_deref().unwrap_or(body);
+    let flat: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    short(&flat)
+}
+
 pub fn gemini_error_message(status: u16, body: &str) -> String {
     let lead = match status {
+        400 if is_gemini_key_error(body) => {
+            "Gemini did not accept the key. Check GEMINI_API_KEY in your .env file."
+        }
         400 => "Gemini did not accept the request. Check GEMINI_MODEL: it must be a model name from Google AI Studio.",
         401 | 403 => "Gemini did not accept the key. Check GEMINI_API_KEY in your .env file.",
         404 => "Gemini does not know that model. Check GEMINI_MODEL against the model list in Google AI Studio.",
         429 => "Gemini's free tier limit was reached. Wait a minute and try again.",
+        503 => "Gemini is temporarily busy (high demand). Wait a moment and try again, or try another GEMINI_MODEL.",
         _ => "Gemini could not answer.",
     };
-    let tag = if status == 429 { daily_tag(body) } else { "" };
-    format!("{lead}{tag} (HTTP {status}: {})", short(body).trim())
+    let tag = if status == 429 {
+        let base = daily_tag(body);
+        if base.is_empty() && body.to_ascii_lowercase().contains("perday") {
+            " (daily limit)"
+        } else {
+            base
+        }
+    } else {
+        ""
+    };
+    format!("{lead}{tag} (HTTP {status}: {})", gemini_excerpt(body))
 }
 
 /// Anthropic's Messages API. The key is sent only in the `x-api-key` header.
@@ -553,7 +660,10 @@ fn make_gemini(get: &dyn Fn(&str) -> Option<String>) -> Result<GeminiClient, Cor
                 .to_string(),
         )
     })?;
-    Ok(GeminiClient::new(key, model))
+    Ok(GeminiClient::new(
+        key.trim().to_string(),
+        model.trim().to_string(),
+    ))
 }
 
 /// Picks the model. This build is free-only and cloud-only: Groq's free tier (the default) or
@@ -984,5 +1094,173 @@ mod tests {
             ("TRIPLE_M_POWER", "huge"),
         ]));
         assert!(c.is_ok());
+    }
+
+    #[test]
+    fn gemini_400_with_invalid_key_points_to_api_key_not_model() {
+        let body = r#"[{
+  "error": {
+    "code": 400,
+    "message": "Please pass a valid API key",
+    "status": "INVALID_ARGUMENT"
+  }
+}]"#;
+        let msg = gemini_error_message(400, body);
+        assert!(msg.contains("GEMINI_API_KEY"), "{msg}");
+        assert!(!msg.contains("Check GEMINI_MODEL"), "{msg}");
+        assert!(msg.contains("Please pass a valid API key"), "{msg}");
+        assert!(!msg.contains('\n'), "{msg}");
+    }
+
+    #[test]
+    fn gemini_errors_extract_google_message_and_handle_503_and_perday() {
+        let busy = r#"[{
+  "error": {
+    "code": 503,
+    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary.",
+    "status": "UNAVAILABLE"
+  }
+}]"#;
+        let msg_503 = gemini_error_message(503, busy);
+        assert!(msg_503.contains("high demand"), "{msg_503}");
+        assert!(!msg_503.contains('\n'), "{msg_503}");
+
+        let quota = r#"[{
+  "error": {
+    "code": 429,
+    "message": "You exceeded your current quota.",
+    "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]
+  }
+}]"#;
+        let msg_429 = gemini_error_message(429, quota);
+        assert!(
+            is_rate_limit(&msg_429) && is_daily_limit(&msg_429),
+            "{msg_429}"
+        );
+        assert!(
+            msg_429.contains("You exceeded your current quota."),
+            "{msg_429}"
+        );
+
+        let key = format!("AIza{}", "b".repeat(35));
+        let msg_redacted = gemini_error_message(400, &format!("bad key {key}"));
+        assert!(!msg_redacted.contains(&key), "{msg_redacted}");
+    }
+
+    #[test]
+    fn gemini_json_mode_sets_response_format_and_falls_back_on_400() {
+        let mut seen = Vec::new();
+        let reply = gemini_chat_with(
+            "gemma-4-31b-it",
+            &request(),
+            true,
+            std::time::Duration::ZERO,
+            |body| {
+                seen.push(body.clone());
+                if body.get("reasoning_effort").is_some() {
+                    return Ok((
+                        400,
+                        r#"[{"error":{"code":400,"message":"Thinking level is not supported for this model."}}]"#
+                            .into(),
+                    ));
+                }
+                if body.get("response_format").is_some() {
+                    return Ok((
+                        400,
+                        r#"[{"error":{"code":400,"message":"JSON mode is not enabled for this model."}}]"#
+                            .into(),
+                    ));
+                }
+                Ok((
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"finish\",\"report\":\"ok\"}"}}]}"#
+                        .into(),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["response_format"]["type"], "json_object");
+        assert_eq!(seen[0]["reasoning_effort"], "low");
+        assert_eq!(seen[1]["response_format"]["type"], "json_object");
+        assert!(seen[1].get("reasoning_effort").is_none());
+        assert!(seen[2].get("response_format").is_none());
+        assert!(reply.contains("\"finish\""));
+
+        let mut key_calls = 0;
+        let err = gemini_chat_with(
+            "gemini-3.5-flash-lite",
+            &request(),
+            true,
+            std::time::Duration::ZERO,
+            |_| {
+                key_calls += 1;
+                Ok((
+                    400,
+                    r#"[{"error":{"code":400,"message":"Please pass a valid API key"}}]"#.into(),
+                ))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(key_calls, 1, "bad API key should not retry");
+        assert!(err.contains("GEMINI_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn gemini_retries_transient_503_and_rejects_empty_reply() {
+        let mut attempts = 0;
+        let ok = gemini_chat_with(
+            "gemini-3.5-flash-lite",
+            &request(),
+            false,
+            std::time::Duration::ZERO,
+            |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    Ok((
+                        503,
+                        r#"[{"error":{"code":503,"message":"This model is currently experiencing high demand."}}]"#
+                            .into(),
+                    ))
+                } else {
+                    Ok((
+                        200,
+                        r#"{"choices":[{"message":{"role":"assistant","content":"Looks fine."}}]}"#
+                            .into(),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(ok, "Looks fine.");
+
+        let err = gemini_chat_with(
+            "gemini-3.5-flash-lite",
+            &request(),
+            false,
+            std::time::Duration::ZERO,
+            |_| {
+                Ok((
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"   "}}]}"#.into(),
+                ))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("empty reply"), "{err}");
+    }
+
+    #[test]
+    fn gemini_trims_whitespace_in_settings() {
+        let c = client_from_settings(env(&[
+            ("TRIPLE_M_PROVIDER", "gemini"),
+            ("GEMINI_API_KEY", "  k  "),
+            ("GEMINI_MODEL", "  gemini-3.5-flash-lite  "),
+        ]))
+        .unwrap();
+        assert_eq!(c.model_name(), "gemini-3.5-flash-lite");
     }
 }
