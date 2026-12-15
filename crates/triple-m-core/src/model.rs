@@ -149,43 +149,98 @@ impl ModelClient for GroqClient {
     }
 }
 
+/// Retries transient HTTP 503 overload responses briefly before failing.
+fn send_with_503_retry(
+    payload: &Value,
+    retry_delay: std::time::Duration,
+    send: &mut impl FnMut(&Value) -> Result<(u16, String), CoreError>,
+) -> Result<(u16, String), CoreError> {
+    for attempt in 0..=2 {
+        let (status, text) = send(payload)?;
+        if status == 503 && attempt < 2 {
+            if !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
+            continue;
+        }
+        return Ok((status, text));
+    }
+    unreachable!()
+}
+
+/// Parses an OpenAI-style reply and rejects empty/whitespace-only completions.
+fn parse_non_empty_openai_reply(
+    provider: &str,
+    text: &str,
+    empty_message: &str,
+) -> Result<String, CoreError> {
+    let reply = parse_openai_reply(text).map_err(|message| CoreError::Model {
+        provider: provider.into(),
+        message,
+    })?;
+    if reply.trim().is_empty() {
+        return Err(CoreError::Model {
+            provider: provider.into(),
+            message: empty_message.into(),
+        });
+    }
+    Ok(reply)
+}
+
 impl GroqClient {
     fn chat(&self, request: &ChatRequest, json_mode: bool) -> Result<String, CoreError> {
-        let mut body = openai_body(&self.model, request);
-        if json_mode {
-            body["response_format"] = json!({"type": "json_object"});
-            // Agent steps are short decisions: a long hidden "thinking" pass can use up the
-            // whole answer and leave it empty.
-            if self.model.starts_with("openai/gpt-oss") {
-                body["reasoning_effort"] = json!("low");
-            }
-        }
         let auth = format!("Bearer {}", self.api_key);
         let headers = [("Authorization", auth.as_str())];
-        let (mut status, mut text) = post("groq", GROQ_URL, &headers, &body)?;
-        if json_mode && status == 400 && text.contains("json_validate_failed") {
-            // JSON mode could not produce an answer: ask again in plain mode.
-            if let Some(object) = body.as_object_mut() {
-                object.remove("response_format");
-            }
-            (status, text) = post("groq", GROQ_URL, &headers, &body)?;
-        }
-        if status == 400 {
-            if let Some(reply) = recover_function_call(&text) {
-                return Ok(reply);
-            }
-        }
-        if status != 200 {
-            return Err(CoreError::Model {
-                provider: "groq".into(),
-                message: groq_error_message(status, &text),
-            });
-        }
-        parse_openai_reply(&text).map_err(|message| CoreError::Model {
-            provider: "groq".into(),
-            message,
-        })
+        groq_chat_with(
+            &self.model,
+            request,
+            json_mode,
+            std::time::Duration::from_secs(2),
+            |body| post("groq", GROQ_URL, &headers, body),
+        )
     }
+}
+
+fn groq_chat_with(
+    model: &str,
+    request: &ChatRequest,
+    json_mode: bool,
+    retry_delay: std::time::Duration,
+    mut send: impl FnMut(&Value) -> Result<(u16, String), CoreError>,
+) -> Result<String, CoreError> {
+    let mut body = openai_body(model, request);
+    if json_mode {
+        body["response_format"] = json!({"type": "json_object"});
+        // Agent steps are short decisions: a long hidden "thinking" pass can use up the
+        // whole answer and leave it empty.
+        if model.starts_with("openai/gpt-oss") {
+            body["reasoning_effort"] = json!("low");
+        }
+    }
+    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    if json_mode && status == 400 && text.contains("json_validate_failed") {
+        // JSON mode could not produce an answer: ask again in plain mode.
+        if let Some(object) = body.as_object_mut() {
+            object.remove("response_format");
+        }
+        (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    }
+    if status == 400 {
+        if let Some(reply) = recover_function_call(&text) {
+            return Ok(reply);
+        }
+    }
+    if status != 200 {
+        return Err(CoreError::Model {
+            provider: "groq".into(),
+            message: groq_error_message(status, &text),
+        });
+    }
+    parse_non_empty_openai_reply(
+        "groq",
+        &text,
+        "Groq returned an empty reply. Try again or switch GROQ_MODEL.",
+    )
 }
 
 /// Google's Gemini API through its OpenAI-compatible chat endpoint. The key is sent only in the
@@ -258,34 +313,20 @@ fn gemini_chat_with(
         body["response_format"] = json!({"type": "json_object"});
         body["reasoning_effort"] = json!("low");
     }
-    let mut send_with_503_retry = |payload: &Value| -> Result<(u16, String), CoreError> {
-        for attempt in 0..=2 {
-            let (status, text) = send(payload)?;
-            if status == 503 && attempt < 2 {
-                if !retry_delay.is_zero() {
-                    std::thread::sleep(retry_delay);
-                }
-                continue;
-            }
-            return Ok((status, text));
-        }
-        unreachable!()
-    };
-
-    let (mut status, mut text) = send_with_503_retry(&body)?;
+    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && !is_gemini_key_error(&text) {
         if body.get("reasoning_effort").is_some() && is_thinking_unsupported(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body)?;
+            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
         }
         if status == 400 && !is_gemini_key_error(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("response_format");
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body)?;
+            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
         }
     }
     if status != 200 {
@@ -294,21 +335,18 @@ fn gemini_chat_with(
             message: gemini_error_message(status, &text),
         });
     }
-    let reply = parse_openai_reply(&text).map_err(|message| CoreError::Model {
-        provider: "gemini".into(),
-        message,
-    })?;
-    if reply.trim().is_empty() {
-        return Err(CoreError::Model {
-            provider: "gemini".into(),
-            message: "Gemini returned an empty reply. Try again or use another GEMINI_MODEL."
-                .into(),
-        });
-    }
-    Ok(reply)
+    parse_non_empty_openai_reply(
+        "gemini",
+        &text,
+        "Gemini returned an empty reply. Try again or use another GEMINI_MODEL.",
+    )
 }
 
-/// A plain sentence for a failed Gemini request, with the HTTP status and a short excerpt.
+/// True when a provider error reports temporary high demand (HTTP 503).
+pub fn is_temporary_overload(message: &str) -> bool {
+    message.contains("temporarily busy")
+}
+
 /// True for the message a provider error gets when a free tier's limit was reached.
 pub fn is_rate_limit(message: &str) -> bool {
     message.contains("limit was reached")
@@ -335,7 +373,7 @@ fn daily_tag(body: &str) -> &'static str {
     }
 }
 
-fn gemini_excerpt(body: &str) -> String {
+fn json_error_excerpt(body: &str) -> String {
     let extracted = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
@@ -350,6 +388,7 @@ fn gemini_excerpt(body: &str) -> String {
     short(&flat)
 }
 
+/// A plain sentence for a failed Gemini request, with the HTTP status and a short excerpt.
 pub fn gemini_error_message(status: u16, body: &str) -> String {
     let lead = match status {
         400 if is_gemini_key_error(body) => {
@@ -372,7 +411,7 @@ pub fn gemini_error_message(status: u16, body: &str) -> String {
     } else {
         ""
     };
-    format!("{lead}{tag} (HTTP {status}: {})", gemini_excerpt(body))
+    format!("{lead}{tag} (HTTP {status}: {})", json_error_excerpt(body))
 }
 
 /// Anthropic's Messages API. The key is sent only in the `x-api-key` header.
@@ -477,13 +516,15 @@ pub fn recover_function_call(body: &str) -> Option<String> {
 /// A plain sentence for a failed Groq request, with the HTTP status and a short excerpt.
 pub fn groq_error_message(status: u16, body: &str) -> String {
     let what = match status {
+        400 => "Groq did not accept the request. Check GROQ_MODEL.",
         401 | 403 => "Groq did not accept the key. Check GROQ_API_KEY in your .env file.",
         413 => "The request was too large for Groq's free tier. Review a smaller change.",
         429 => "Groq's free tier limit was reached. Wait a minute and try again, or review a smaller change.",
+        503 => "Groq is temporarily busy (high demand). Wait a moment and try again.",
         _ => "Groq could not answer.",
     };
     let tag = if status == 429 { daily_tag(body) } else { "" };
-    format!("{what}{tag} (HTTP {status}: {})", short(body))
+    format!("{what}{tag} (HTTP {status}: {})", json_error_excerpt(body))
 }
 
 /// The first 300 characters of a provider's reply, with credentials removed, for error messages.
@@ -544,25 +585,29 @@ impl FallbackClient {
                 if self.cloud.is_none() {
                     return Err(err);
                 }
-                // A rate limit on one free model is not a reason to stay on it: try the other
-                // one, which has its own limit. Each model is tried once per call, and the
-                // one that answered stays current.
-                let limited = is_rate_limit(&err.to_string());
-                if limited {
+                // A rate limit or temporary overload on one free model is not a reason to stay on
+                // it: try the other one, which has its own limit. Each model is tried once per
+                // call, and the one that answered stays current.
+                let err_msg = err.to_string();
+                let try_other = is_rate_limit(&err_msg) || is_temporary_overload(&err_msg);
+                if try_other {
                     let first = self.on_cloud.load(Ordering::SeqCst);
                     self.on_cloud.store(!first, Ordering::SeqCst);
                     return match run(self.current()) {
                         Ok(reply) => Ok(reply),
                         Err(second) => {
-                            if !is_rate_limit(&second.to_string()) {
+                            let second_msg = second.to_string();
+                            let second_transient =
+                                is_rate_limit(&second_msg) || is_temporary_overload(&second_msg);
+                            // Restore the primary model before returning so a broken backup (such
+                            // as a bad key) does not hijack later turns, and so a dual limit
+                            // returns to the first model.
+                            self.on_cloud.store(first, Ordering::SeqCst);
+                            if !second_transient {
                                 // The other model failed for a different reason, such as a bad
                                 // key: say so, rather than hiding it behind a rate limit.
                                 return Err(second);
                             }
-                            // Both are limited. Go back to the first model, and report the
-                            // limit that clears sooner: a per-minute limit is worth waiting
-                            // for, a daily one is not.
-                            self.on_cloud.store(first, Ordering::SeqCst);
                             let daily = |e: &CoreError| is_daily_limit(&e.to_string());
                             Err(if daily(&err) && !daily(&second) {
                                 second
@@ -606,7 +651,7 @@ impl ModelClient for FallbackClient {
     fn escalate(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.cloud.is_some() && !self.on_cloud.swap(true, Ordering::SeqCst) {
-            tracing::info!("switching from the local model to the cloud model");
+            tracing::info!("switching to the backup model");
             return true;
         }
         false
@@ -644,7 +689,10 @@ fn make_groq(get: &dyn Fn(&str) -> Option<String>, model: &str) -> Result<GroqCl
             "GROQ_API_KEY is not set. Put it in .env or the environment. It is never printed. Get a free key at https://console.groq.com.".to_string(),
         )
     })?;
-    Ok(GroqClient::new(key, model.to_string()))
+    Ok(GroqClient::new(
+        key.trim().to_string(),
+        model.trim().to_string(),
+    ))
 }
 
 fn make_gemini(get: &dyn Fn(&str) -> Option<String>) -> Result<GeminiClient, CoreError> {
@@ -709,14 +757,27 @@ pub fn client_from_settings(
                 )))
             }
         };
-        Ok(get("GROQ_MODEL").unwrap_or_else(|| by_power.to_string()))
+        Ok(get("GROQ_MODEL")
+            .map(|m| m.trim().to_string())
+            .unwrap_or_else(|| by_power.to_string()))
     };
     match provider.as_str() {
         "auto" => {
             let primary: Box<dyn ModelClient> = match groq_model().and_then(|m| make_groq(&get, &m)) {
                 Ok(groq) => Box::new(groq),
-                // No Groq key: Gemini alone, if it is set up.
-                Err(groq_err) => return make_gemini(&get).map(|g| Box::new(g) as _).map_err(|_| groq_err),
+                // No Groq key: Gemini alone, if it is set up. If a Gemini key is present without
+                // GEMINI_MODEL, surface the Gemini error rather than asking for GROQ_API_KEY.
+                Err(groq_err) => {
+                    return match make_gemini(&get) {
+                        Ok(gemini) => Ok(Box::new(gemini)),
+                        Err(gemini_err)
+                            if get("GROQ_API_KEY").is_none() && get("GEMINI_API_KEY").is_some() =>
+                        {
+                            Err(gemini_err)
+                        }
+                        Err(_) => Err(groq_err),
+                    }
+                }
             };
             let backup: Option<Box<dyn ModelClient>> = match make_gemini(&get) {
                 Ok(gemini) => Some(Box::new(gemini)),
@@ -1262,5 +1323,103 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.model_name(), "gemini-3.5-flash-lite");
+    }
+
+    #[test]
+    fn groq_retries_transient_503_extracts_json_errors_and_rejects_empty_reply() {
+        let msg_503 = groq_error_message(
+            503,
+            r#"{"error":{"message":"Service unavailable right now.\nTry again."}}"#,
+        );
+        assert!(msg_503.contains("temporarily busy"), "{msg_503}");
+        assert!(
+            msg_503.contains("Service unavailable right now."),
+            "{msg_503}"
+        );
+        assert!(!msg_503.contains('\n'), "{msg_503}");
+
+        let msg_400 = groq_error_message(400, r#"{"error":{"message":"model_not_found"}}"#);
+        assert!(msg_400.contains("GROQ_MODEL"), "{msg_400}");
+
+        let mut attempts = 0;
+        let ok = groq_chat_with(
+            DEFAULT_GROQ_MODEL,
+            &request(),
+            true,
+            std::time::Duration::ZERO,
+            |body| {
+                attempts += 1;
+                assert_eq!(body["response_format"]["type"], "json_object");
+                if attempts == 1 {
+                    Ok((503, r#"{"error":{"message":"busy"}}"#.into()))
+                } else {
+                    Ok((
+                        200,
+                        r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"finish\",\"report\":\"ok\"}"}}]}"#
+                            .into(),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(ok.contains("\"finish\""));
+
+        let empty_err = groq_chat_with(
+            DEFAULT_GROQ_MODEL,
+            &request(),
+            false,
+            std::time::Duration::ZERO,
+            |_| {
+                Ok((
+                    200,
+                    r#"{"choices":[{"message":{"role":"assistant","content":"   "}}]}"#.into(),
+                ))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(empty_err.contains("empty reply"), "{empty_err}");
+    }
+
+    #[test]
+    fn groq_trims_whitespace_in_settings() {
+        let c = client_from_settings(env(&[
+            ("TRIPLE_M_PROVIDER", "groq"),
+            ("GROQ_API_KEY", "  gsk_key  "),
+            ("GROQ_MODEL", "  openai/gpt-oss-120b  "),
+        ]))
+        .unwrap();
+        assert_eq!(c.model_name(), "openai/gpt-oss-120b");
+    }
+
+    #[test]
+    fn auto_with_gemini_key_but_missing_model_reports_gemini_model_error() {
+        let err = client_from_settings(env(&[("GEMINI_API_KEY", "k")]))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("GEMINI_MODEL"), "{err}");
+    }
+
+    #[test]
+    fn fallback_switches_on_503_and_stays_on_healthy_model_if_backup_is_broken() {
+        let busy_to_ok = FallbackClient::new(
+            Box::new(Fixed(
+                "gemini",
+                Err("Gemini is temporarily busy (high demand). (HTTP 503)"),
+            )),
+            Some(Box::new(Fixed("groq", Ok("ok")))),
+        );
+        assert_eq!(busy_to_ok.complete(&ask()).unwrap(), "ok");
+        assert_eq!(busy_to_ok.provider(), "groq");
+
+        let broken_backup = FallbackClient::new(
+            Box::new(Fixed("a", Err(MINUTE))),
+            Some(Box::new(Fixed("b", Err("Gemini did not accept the key.")))),
+        );
+        let err = broken_backup.complete(&ask()).unwrap_err().to_string();
+        assert!(err.contains("did not accept the key"), "{err}");
+        assert_eq!(broken_backup.provider(), "a");
     }
 }
