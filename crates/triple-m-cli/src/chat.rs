@@ -520,7 +520,9 @@ fn run_goal(
     if went_auto.get() {
         *mode = Mode::Auto;
     }
-    remember(history, goal, &outcome.report);
+    if outcome.finished || !outcome.steps.is_empty() {
+        remember(history, goal, &outcome.report);
+    }
 
     // A plain answer, with no tool used, is shown as a chat message.
     if outcome.steps.is_empty() && outcome.finished {
@@ -528,6 +530,19 @@ fn run_goal(
         for line in triple_m_core::secrets::strip_controls(outcome.report.trim()).lines() {
             println!("  {} {line}", "▌".with(accent()).bold());
         }
+        println!();
+        return outcome.snapshot;
+    }
+
+    // A failure before the first tool step has no report to show; print the reason once.
+    if outcome.steps.is_empty() && !outcome.finished {
+        println!();
+        let reason = outcome.note.as_deref().unwrap_or(outcome.report.trim());
+        println!(
+            "  {} {}",
+            "!".red().bold(),
+            triple_m_core::secrets::strip_controls(reason).red()
+        );
         println!();
         return outcome.snapshot;
     }
@@ -560,7 +575,11 @@ fn run_goal(
     }
     if !outcome.finished {
         if let Some(note) = &outcome.note {
-            println!("  {} stopped early: {note}", "!".yellow().bold());
+            println!(
+                "  {} stopped early: {}",
+                "!".yellow().bold(),
+                triple_m_core::secrets::strip_controls(note)
+            );
         }
     }
     rule();
@@ -604,13 +623,16 @@ pub fn run(root: PathBuf) -> Result<()> {
     // Makes colours work in older Windows consoles.
     let _ = crossterm::execute!(io::stdout(), crossterm::style::ResetColor);
     if let Ok(name) = std::env::var("TRIPLE_M_COLOR") {
-        if let Some(i) = THEMES.iter().position(|(n, _)| *n == name.trim()) {
+        if let Some(i) = resolve_theme(&name) {
             THEME.store(i, Ordering::Relaxed);
         }
     }
     let client = client_from_settings(|key| std::env::var(key).ok())?;
     let provider = client.provider().to_string();
-    let mut mode = match std::env::var("TRIPLE_M_MODE").as_deref() {
+    let mut mode = match std::env::var("TRIPLE_M_MODE")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Ok("ask") => Mode::Ask,
         Ok("read") => Mode::Read,
         _ => Mode::Auto,
@@ -659,10 +681,9 @@ pub fn run(root: PathBuf) -> Result<()> {
         }
         // A command such as /charge turns into a goal for the agent, and may force read-only.
         let mut job: Option<(String, bool)> = None;
-        if let Some(command) = line.strip_prefix('/') {
-            let mut parts = command.split_whitespace();
-            match parts.next().unwrap_or("") {
-                "charge" | "go" => {
+        if let Some(action) = parse_slash(&line) {
+            match action {
+                SlashAction::Charge { scope } => {
                     if mode == Mode::Read {
                         println!(
                             "  {}",
@@ -670,7 +691,6 @@ pub fn run(root: PathBuf) -> Result<()> {
                                 .dark_grey()
                         );
                     }
-                    let scope = parts.collect::<Vec<_>>().join(" ");
                     let goal = if scope.is_empty() {
                         CHARGE_GOAL.to_string()
                     } else {
@@ -678,8 +698,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                     };
                     job = Some((goal, false));
                 }
-                "look" | "scan" => {
-                    let scope = parts.collect::<Vec<_>>().join(" ");
+                SlashAction::Look { scope } => {
                     let goal = if scope.is_empty() {
                         LOOK_GOAL.to_string()
                     } else {
@@ -687,7 +706,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                     };
                     job = Some((goal, true));
                 }
-                "fallback" | "back" | "undo" => match last_snapshot.clone() {
+                SlashAction::Fallback => match last_snapshot.clone() {
                     None => println!(
                         "  Nothing to undo from this session yet. /snapshots lists older ones."
                     ),
@@ -713,7 +732,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                         }
                     }
                 },
-                "status" => {
+                SlashAction::Status => {
                     println!("  mode      {}", mode.label());
                     println!("  model     {} ({})", client.provider(), client.model_name());
                     println!("  steps     up to {steps} per goal");
@@ -723,12 +742,12 @@ pub fn run(root: PathBuf) -> Result<()> {
                         None => println!("  no changes made this session"),
                     }
                 }
-                "stop" => println!(
+                SlashAction::Stop => println!(
                     "  Nothing is running. While the agent works, press Ctrl+C to stop it after its current step."
                 ),
-                "quit" | "exit" | "q" => break,
-                "help" | "?" => help(),
-                "model" => {
+                SlashAction::Quit => break,
+                SlashAction::Help => help(),
+                SlashAction::Model => {
                     println!(
                         "  Provider now answering: {} ({})",
                         client.provider(),
@@ -738,50 +757,44 @@ pub fn run(root: PathBuf) -> Result<()> {
                         "  Your messages, the files it reads and the results of its commands are sent to this free cloud provider, with credentials removed first. If it is rate-limited or struggles, a second free model takes over and you are told."
                     );
                 }
-                "read" => {
-                    mode = Mode::Read;
+                SlashAction::SetMode(new_mode) => {
+                    mode = new_mode;
                     println!("  mode: {}", mode.label());
                 }
-                "ask" => {
-                    mode = Mode::Ask;
-                    println!("  mode: {}", mode.label());
-                }
-                "auto" => {
-                    mode = Mode::Auto;
-                    println!("  mode: {}", mode.label());
-                }
-                "color" | "colour" | "theme" => match parts.next() {
-                    Some(name) => match THEMES.iter().position(|(n, _)| *n == name) {
+                SlashAction::Color(name) => match name {
+                    Some(name) => match resolve_theme(&name) {
                         Some(i) => {
                             THEME.store(i, Ordering::Relaxed);
-                            println!("  {}", format!("colour: {name}").with(accent()).bold());
+                            let shown = THEMES[i].0;
+                            println!("  {}", format!("colour: {shown}").with(accent()).bold());
                         }
                         None => println!("  Choose one of: {}.", theme_names()),
                     },
                     None => println!("  Choose one of: {}. Example: /color violet", theme_names()),
                 },
-                "steps" => match parts.next().and_then(|n| n.parse::<usize>().ok()) {
+                SlashAction::Steps(parsed) => match parsed {
                     Some(n) if (1..=MAX_CHANGE_STEPS).contains(&n) => {
                         steps = n;
                         println!("  up to {steps} steps per goal");
                     }
                     _ => println!("  Give a number from 1 to {MAX_CHANGE_STEPS}."),
                 },
-                "snapshots" => {
+                SlashAction::Snapshots => {
                     if let Err(e) = crate::show_snapshots(&root) {
                         println!("  {e}");
                     }
                 }
-                "restore" => match parts.next() {
+                SlashAction::Restore { id, apply } => match id {
                     Some(id) => {
-                        let apply = parts.next() == Some("yes");
-                        if let Err(e) = crate::restore(&root, id, apply) {
+                        if let Err(e) = crate::restore(&root, &id, apply) {
                             println!("  {e}");
                         }
                     }
                     None => println!("  Give a snapshot id. See /snapshots."),
                 },
-                other => println!("  Unknown command /{other}. Type /help."),
+                SlashAction::Unknown(other) => {
+                    println!("  Unknown command /{other}. Type /help.");
+                }
             }
             if job.is_none() {
                 continue;
@@ -824,5 +837,138 @@ fn short(mode: Mode) -> &'static str {
         Mode::Read => "read",
         Mode::Ask => "ask",
         Mode::Auto => "auto",
+    }
+}
+
+fn resolve_theme(name: &str) -> Option<usize> {
+    let wanted = name.trim().to_ascii_lowercase();
+    THEMES.iter().position(|(n, _)| *n == wanted)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlashAction {
+    Charge { scope: String },
+    Look { scope: String },
+    Fallback,
+    Status,
+    Stop,
+    Quit,
+    Help,
+    Model,
+    SetMode(Mode),
+    Color(Option<String>),
+    Steps(Option<usize>),
+    Snapshots,
+    Restore { id: Option<String>, apply: bool },
+    Unknown(String),
+}
+
+fn parse_slash(line: &str) -> Option<SlashAction> {
+    let command = line.strip_prefix('/')?;
+    let mut parts = command.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let action = match name.to_ascii_lowercase().as_str() {
+        "charge" | "go" => SlashAction::Charge {
+            scope: parts.collect::<Vec<_>>().join(" "),
+        },
+        "look" | "scan" => SlashAction::Look {
+            scope: parts.collect::<Vec<_>>().join(" "),
+        },
+        "fallback" | "back" | "undo" => SlashAction::Fallback,
+        "status" => SlashAction::Status,
+        "stop" => SlashAction::Stop,
+        "quit" | "exit" | "q" => SlashAction::Quit,
+        "help" | "?" => SlashAction::Help,
+        "model" => SlashAction::Model,
+        "read" => SlashAction::SetMode(Mode::Read),
+        "ask" => SlashAction::SetMode(Mode::Ask),
+        "auto" => SlashAction::SetMode(Mode::Auto),
+        "color" | "colour" | "theme" => SlashAction::Color(parts.next().map(str::to_string)),
+        "steps" => SlashAction::Steps(parts.next().and_then(|n| n.parse::<usize>().ok())),
+        "snapshots" => SlashAction::Snapshots,
+        "restore" => SlashAction::Restore {
+            id: parts.next().map(str::to_string),
+            apply: parts.next().is_some_and(|w| w.eq_ignore_ascii_case("yes")),
+        },
+        _ => SlashAction::Unknown(name.to_string()),
+    };
+    Some(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_commands_are_case_insensitive_and_keep_arguments() {
+        assert_eq!(parse_slash("hello"), None);
+        assert_eq!(parse_slash("/Help"), Some(SlashAction::Help));
+        assert_eq!(parse_slash("/QUIT"), Some(SlashAction::Quit));
+        assert_eq!(
+            parse_slash("/Charge src/ crates/"),
+            Some(SlashAction::Charge {
+                scope: "src/ crates/".to_string()
+            })
+        );
+        assert_eq!(
+            parse_slash("/Look"),
+            Some(SlashAction::Look {
+                scope: String::new()
+            })
+        );
+        assert_eq!(
+            parse_slash("/Color Violet"),
+            Some(SlashAction::Color(Some("Violet".to_string())))
+        );
+        assert_eq!(parse_slash("/Steps 15"), Some(SlashAction::Steps(Some(15))));
+        assert_eq!(
+            parse_slash("/Restore snap-1 YES"),
+            Some(SlashAction::Restore {
+                id: Some("snap-1".to_string()),
+                apply: true
+            })
+        );
+        assert_eq!(
+            parse_slash("/Restore snap-1"),
+            Some(SlashAction::Restore {
+                id: Some("snap-1".to_string()),
+                apply: false
+            })
+        );
+        assert_eq!(
+            parse_slash("/nope"),
+            Some(SlashAction::Unknown("nope".to_string()))
+        );
+    }
+
+    #[test]
+    fn theme_lookup_is_case_insensitive_and_trimmed() {
+        assert_eq!(resolve_theme("coral"), Some(0));
+        assert_eq!(resolve_theme("  Violet "), Some(3));
+        assert_eq!(resolve_theme("AMBER"), Some(5));
+        assert_eq!(resolve_theme("unknown"), None);
+    }
+
+    #[test]
+    fn remember_keeps_at_most_three_exchanges_and_respects_utf8() {
+        let mut history = Vec::new();
+        let long = "é".repeat(250);
+        for i in 0..5 {
+            remember(
+                &mut history,
+                &format!("{i}:{long}"),
+                &format!("r{i}:{long}"),
+            );
+        }
+        assert_eq!(history.len(), 3);
+        assert!(history[0].0.starts_with("2:"));
+        assert!(history[2].0.starts_with("4:"));
+    }
+
+    #[test]
+    fn logo_rows_produce_five_non_empty_rows() {
+        let rows = logo_rows();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|r| !r.is_empty()));
     }
 }
