@@ -90,7 +90,7 @@ The [README](../README.md#models) lists the models. These settings go in your ow
   - Another planner: `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. Another quick model: `NVIDIA_FAST_MODEL`. One model for everything: `NVIDIA_FAST_MODEL=off`.
   - It is a free trial for testing, with a limit of about 40 requests a minute. NVIDIA records what is sent, so do not use it with private code.
 - **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `TRIPLE_M_LOCAL_MODEL=qwen3.8:27b` is a smaller download (about 18 GB) for one graphics card. `TRIPLE_M_LOCAL_MODEL` takes any other name too, and `TRIPLE_M_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
-- **Not tested yet with the real services:** the Qwen, DeepSeek, NVIDIA and local models were tested against stand-ins only.
+- **Not tested yet with the real services:** the Qwen, DeepSeek and local models were tested against stand-ins only. NVIDIA and Groq were tested on small real jobs.
 
 The free cloud models:
 
