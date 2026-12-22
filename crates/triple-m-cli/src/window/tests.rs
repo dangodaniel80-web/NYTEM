@@ -134,6 +134,32 @@ fn other_websites_and_other_names_are_refused_even_with_the_key() {
     assert_eq!(status, 200);
 }
 
+/// Refusing before the whole request has arrived makes the server drop the connection, and the
+/// page then sees a broken connection in place of the reason.
+#[test]
+fn a_refused_request_is_read_to_its_end_so_the_reason_arrives() {
+    use std::io::{Read, Write};
+    let w = Window::open(None, &[]);
+    let host = w.base.trim_start_matches("http://");
+    for origin in ["", "Origin: https://evil.example\r\n"] {
+        let mut socket = std::net::TcpStream::connect(host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // The second request shows that the connection is still good after the first refusal.
+        for _ in 0..2 {
+            let head = format!("POST /api/stop HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+            socket.write_all(head.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            socket.write_all(b"{}").unwrap();
+            let mut answer = [0u8; 4096];
+            let size = socket.read(&mut answer).unwrap();
+            let answer = String::from_utf8_lossy(&answer[..size]).to_string();
+            assert!(answer.starts_with("HTTP/1.1 40"), "{answer:?}");
+        }
+    }
+}
+
 #[test]
 fn the_page_is_served_with_its_safety_headers_and_holds_no_secret() {
     let w = Window::open(None, &[]);

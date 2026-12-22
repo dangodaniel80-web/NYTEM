@@ -293,6 +293,7 @@ async fn only_this_page(State(app): State<Shared>, request: Request, next: Next)
     let mut response = if comes_from_here(request.headers(), request.method(), app.port) {
         next.run(request).await
     } else {
+        read_to_end(request).await;
         refuse(
             StatusCode::FORBIDDEN,
             "This request did not come from the Triple M window.",
@@ -309,6 +310,12 @@ async fn only_this_page(State(app): State<Shared>, request: Request, next: Next)
         headers.insert(name, HeaderValue::from_static(value));
     }
     response
+}
+
+/// Takes in the rest of a request that is about to be refused, up to the size limit. Without this
+/// the connection is dropped and the page never sees the reason.
+async fn read_to_end(request: Request) {
+    let _ = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await;
 }
 
 fn comes_from_here(headers: &HeaderMap, method: &Method, port: u16) -> bool {
@@ -334,6 +341,7 @@ async fn need_key(State(app): State<Shared>, request: Request, next: Next) -> Re
         .get(KEY_HEADER)
         .and_then(|v| v.to_str().ok());
     if !given.is_some_and(|g| same(g, &app.key)) {
+        read_to_end(request).await;
         return refuse(
             StatusCode::UNAUTHORIZED,
             "This page is no longer connected. Start the Triple M window again.",
