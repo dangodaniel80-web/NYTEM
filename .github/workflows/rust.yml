@@ -57,6 +57,24 @@ jobs:
           sh pkg/install.sh
           "$TRIPLE_M_INSTALL_DIR/triple-m" --version
 
+      # Downloads the latest release, as a person would. The program is an older one than this code.
+      - name: Test the one-line installer (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export TRIPLE_M_INSTALL_DIR="$RUNNER_TEMP/tm-get"
+          sh install/get.sh
+          "$TRIPLE_M_INSTALL_DIR/triple-m" --version
+
+      - name: Test the one-line installer (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tm-get'
+          Get-Content install/get.ps1 -Raw | Invoke-Expression
+          & (Join-Path $env:LOCALAPPDATA 'triple-m\bin\triple-m.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # Opens the icon the way a double-click does, and checks that the window goes on running
       # after the small script that started it has ended.
       - name: Test the icon (macOS)

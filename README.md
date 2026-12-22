@@ -1,6 +1,6 @@
 # Triple M
 
-Triple M (`triple-m`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. Use it as an app in your browser, or in the terminal. It is an early version.
+Triple M (`triple-m`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
 
 ## What makes it different: proven, or put back
 
@@ -15,62 +15,27 @@ Most AI coding tools change your files and then tell you it worked. triple-m doe
 
 A check proves only what it tests, and no program can spot every way to weaken a test. If you edit a file while a command of the agent is running, your edit can count as the command's; it is then kept in the snapshot of the agent's version. Putting files back does not undo things a program did outside your project. In read-only mode nothing changes, so there is no receipt.
 
-## Use it in your browser
+## Install
 
-Open **Triple M** from its icon, or run:
+**Mac (Apple chip) and Linux**, in the terminal:
 
 ```bash
-triple-m window
+curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.sh | sh
 ```
 
-This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo, also after a restart. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
+**Windows**, in PowerShell:
 
-## Install (about two minutes, nothing else to install)
+```powershell
+irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.ps1 | iex
+```
 
-You need only two things. Both are free:
+These download the latest release, check that it arrived whole, and install it for your user only. No admin rights are needed. You can read them first: [get.sh](install/get.sh) and [get.ps1](install/get.ps1).
 
-1. **The triple-m download** for your system, from the repository's **Releases** page:
-   - Windows: `triple-m-windows-x64.zip`
-   - Mac (Apple chip): `triple-m-macos-arm64.tar.gz`
-   - Linux: `triple-m-linux-x64.tar.gz`
-
-   You can [check your download](#check-your-download) first. This is optional.
-2. **A free Groq key.** Create one at https://console.groq.com. No card is needed.
-
-You do **not** need Rust, Python, Node or anything else to run triple-m. Your own projects may need their tools (for example Rust to run `cargo test`), and `triple-m doctor` tells you which are present.
-
-**Windows (Command Prompt)**
-
-1. Unzip the download.
-2. Double-click `install.cmd` in the unzipped folder, or run it from Command Prompt. It copies `triple-m.exe` to your user folder and adds it to *your* PATH. It needs no admin rights.
-3. Double-click the **Triple M** icon on your desktop. It opens in your browser and asks for your free Groq key once. That is all.
-
-To use the terminal instead:
-
-Open a **new** Command Prompt and run:
+Then close the terminal, open a new one, and connect the free AI model. You need a free Groq key from https://console.groq.com (no card):
 
 ```bash
 triple-m setup
-triple-m doctor
 ```
-
-**Mac and Linux (Terminal)**
-
-```bash
-tar xzf triple-m-*.tar.gz
-sh triple-m/install.sh
-```
-
-Then open **Triple M** from its icon: in the Applications folder of your home folder on a Mac, or in your applications menu on Linux. It opens in your browser and asks for your free Groq key once.
-
-To use the terminal instead:
-
-```bash
-triple-m setup
-triple-m doctor
-```
-
-The installer copies the program to `~/.local/bin`, adds the icon (set `TRIPLE_M_NO_ICON=1` to leave it out) and tells you if that folder is not on your PATH yet.
 
 **What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
 
@@ -80,7 +45,66 @@ The installer copies the program to `~/.local/bin`, adds the icon (set `TRIPLE_M
 triple-m
 ```
 
-That opens the chat screen. Type `hello`, or tell it what to fix.
+That opens the chat screen. Type `hello`, or tell it what to fix. It changes files without asking and takes a snapshot first. Type `/ask` if you want to be asked before each change.
+
+If something does not work, `triple-m doctor` says what is missing. You do **not** need Rust, Python or Node to run triple-m, but your own projects may need their tools.
+
+## Use it in your editor
+
+**In the terminal panel.** Open your project, open the terminal inside the editor, and type `triple-m`:
+
+- VS Code and Cursor: **Terminal → New Terminal**
+- JetBrains (IntelliJ, PyCharm, WebStorm): **View → Tool Windows → Terminal**
+
+If it says the command is not found, close the editor completely and open it again, so it sees the new program.
+
+**From the editor's own AI (optional).** The AI chat in your editor can use triple-m's checks and reviews. These tools only look: they do not change your project's files. Run `triple-m setup` first, then add one file to your project.
+
+VS Code, in `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "triple-m": {
+      "type": "stdio",
+      "command": "triple-m",
+      "args": ["mcp", "--root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+Cursor, in `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "triple-m": {
+      "command": "triple-m",
+      "args": ["mcp", "--root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+No key goes in these files. More about these tools: [MCP](#use-triple-m-from-claude-code-and-other-ai-tools-mcp).
+
+## Prefer buttons? Use your browser
+
+This is optional and free:
+
+```bash
+triple-m window
+```
+
+This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo, also after a restart. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
+
+## Install by hand
+
+1. Get the file for your system from the **Releases** page: `triple-m-windows-x64.zip`, `triple-m-macos-arm64.tar.gz` or `triple-m-linux-x64.tar.gz`.
+2. Unpack it. On Windows, double-click `install.cmd`. On a Mac or Linux, run `sh triple-m/install.sh`.
+
+This way also adds an icon that opens the browser window. Leave it out with `TRIPLE_M_NO_ICON=1`, or `-NoIcon` on Windows.
 
 ### Check your download
 
@@ -92,7 +116,7 @@ gh attestation verify triple-m-windows-x64.zip --repo dangodaniel80-web/triple-m
 
 If this fails, do not run the file. Each download also has a `.sha256` file next to it. The proof does not remove the warnings below.
 
-**Warnings you may see:** the program is not signed with a paid Apple or Microsoft certificate yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
+**Warnings you may see** when you download with a browser: the program is not signed with a paid Apple or Microsoft certificate yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
 
 **Making a release (maintainers):** set the version in `Cargo.toml`, then push the matching tag (for example `v0.2.0`). The `release` workflow builds all three downloads, and stops if the tag and the version differ.
 

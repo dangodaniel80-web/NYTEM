@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Stylize};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{AgentConfig, AgentEvent, MAX_AGENT_STEPS, MAX_CHANGE_STEPS};
 use triple_m_core::client_from_settings;
@@ -116,7 +116,10 @@ const CHARGE_GOAL: &str = "Go through the project like a careful engineer. Run i
 const LOOK_GOAL: &str = "Go through the project like a careful reviewer, changing nothing. Run its tests and checks, find every real problem (failing tests, bugs, broken code, missing packages), and report each one with where it is and how you would fix it.";
 
 fn rule() {
-    println!("  {}", "─".repeat(58).dark_grey());
+    println!(
+        "  {}",
+        "─".repeat(columns().saturating_sub(3).min(58)).dark_grey()
+    );
 }
 
 /// The heavy "M" of the logo, one character per pixel.
@@ -180,13 +183,64 @@ fn logo_rows() -> Vec<String> {
         .collect()
 }
 
+/// How many letters fit on a line. The panel in an editor is often narrow. No limit when the
+/// output goes to a file or another program.
+fn columns() -> usize {
+    match size() {
+        Ok((width, _)) if io::stdout().is_terminal() => usize::from(width).max(24),
+        _ => usize::MAX,
+    }
+}
+
+/// Splits a line between words so that each part fits in `width`. Code, tables and other lines
+/// that start with a space or `|` are left as they are, and so is a word that is too long.
+fn fold(line: &str, width: usize) -> Vec<String> {
+    if line.chars().count() <= width || line.starts_with([' ', '\t', '|']) {
+        return vec![line.to_string()];
+    }
+    let mut parts = vec![String::new()];
+    for word in line.split_whitespace() {
+        let last = parts.last_mut().expect("there is always one part");
+        if last.is_empty() {
+            last.push_str(word);
+        } else if last.chars().count() + 1 + word.chars().count() <= width {
+            last.push(' ');
+            last.push_str(word);
+        } else {
+            parts.push(word.to_string());
+        }
+    }
+    parts
+}
+
+/// Prints text two spaces in, broken between words.
+fn say(text: &str, style: impl Fn(String) -> String) {
+    for line in text.lines() {
+        for part in fold(line, columns().saturating_sub(3)) {
+            println!("  {}", style(part));
+        }
+    }
+}
+
+fn grey(text: String) -> String {
+    text.dark_grey().to_string()
+}
+
+fn red(text: String) -> String {
+    text.red().to_string()
+}
+
+fn plain(text: String) -> String {
+    text
+}
+
 fn banner(root: &Path, mode: Mode, steps: usize) {
     let logo = logo_rows();
     let side = [
         String::new(),
         "triple-m".with(accent()).bold().to_string(),
         "your autonomous AI agent".dark_grey().to_string(),
-        format!("v{}  ·  free models only", env!("CARGO_PKG_VERSION"))
+        format!("v{}", env!("CARGO_PKG_VERSION"))
             .dark_grey()
             .to_string(),
         String::new(),
@@ -197,13 +251,21 @@ fn banner(root: &Path, mode: Mode, steps: usize) {
     }
     println!();
     let line = |label: &str, value: String| {
-        println!(
-            "  {} {}  {value}",
-            "›".with(accent()),
-            format!("{label:<8}").dark_grey()
-        );
+        for (i, part) in fold(&value, columns().saturating_sub(15))
+            .iter()
+            .enumerate()
+        {
+            let (mark, label) = if i == 0 { ("›", label) } else { (" ", "") };
+            println!(
+                "  {} {}  {part}",
+                mark.with(accent()),
+                format!("{label:<8}").dark_grey()
+            );
+        }
     };
-    line("project", root.display().to_string());
+    let full = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let full: PathBuf = full.components().collect();
+    line("project", full.display().to_string());
     line("mode", mode.label());
     line("steps", format!("up to {steps} per goal"));
     line(
@@ -211,66 +273,45 @@ fn banner(root: &Path, mode: Mode, steps: usize) {
         "credentials are removed before anything goes to the model (/model)".to_string(),
     );
     println!();
-    println!(
-        "  Say hi, ask a question, or give it a job like {}.",
-        "fix the failing test".italic()
+    say(
+        "Say hi, ask a question, or give it a job like: fix the failing test",
+        plain,
     );
     println!("  Type {} for commands.", "/help".bold());
     println!();
 }
 
+const COMMANDS: &[(&str, &str)] = &[
+    ("/read", "only look, change nothing"),
+    ("/ask", "look and change, asking you before each change"),
+    ("/auto", "look and change without asking"),
+    ("/steps N", "the most steps per goal"),
+    ("/snapshots", "list the saved snapshots"),
+    ("/restore ID", "show what a snapshot would put back"),
+    ("/restore ID yes", "put it back"),
+    ("/charge", "go through the whole project: find, fix, prove"),
+    ("/look", "the same, but only look and report"),
+    ("/fallback", "undo what the agent changed (asks first)"),
+    ("/status", "mode, model and what can be undone"),
+    ("/stop", "Ctrl+C stops the agent after its current step"),
+    ("/color NAME", "coral, cyan, blue, violet, green or amber"),
+    (
+        "/model",
+        "which AI model is answering, and where your code goes",
+    ),
+    ("/help", "show these lines again"),
+    ("/quit", "leave"),
+];
+
 fn help() {
     println!();
     println!("  {}", "Commands".bold());
-    println!(
-        "  {}        what the agent may do: look only",
-        "/read".bold()
-    );
-    println!(
-        "  {}         look and change, asking you before each change",
-        "/ask".bold()
-    );
-    println!(
-        "  {}        look and change without asking (you confirm once)",
-        "/auto".bold()
-    );
-    println!("  {}  the most steps per goal", "/steps N".bold());
-    println!("  {}   list the saved snapshots", "/snapshots".bold());
-    println!(
-        "  {}  show what a snapshot would put back",
-        "/restore ID".bold()
-    );
-    println!("  {} put it back", "/restore ID yes".bold());
-    println!(
-        "  {}     send the agent through the whole project: find, fix, prove",
-        "/charge".bold()
-    );
-    println!(
-        "  {}       the same, but only look and report",
-        "/look".bold()
-    );
-    println!(
-        "  {}   undo what the agent changed (asks first)",
-        "/fallback".bold()
-    );
-    println!(
-        "  {}     mode, model and what can be undone",
-        "/status".bold()
-    );
-    println!(
-        "  {}       Ctrl+C stops the agent after its current step",
-        "/stop".bold()
-    );
-    println!(
-        "  {}  change the colour: coral, cyan, blue, violet, green, amber",
-        "/color NAME".bold()
-    );
-    println!(
-        "  {}       which AI model is answering, and where your code goes",
-        "/model".bold()
-    );
-    println!("  {}        show these lines again", "/help".bold());
-    println!("  {}        leave", "/quit".bold());
+    for (name, what) in COMMANDS {
+        for (i, part) in fold(what, columns().saturating_sub(20)).iter().enumerate() {
+            let name = if i == 0 { name } else { "" };
+            println!("  {} {part}", format!("{name:<15}").bold());
+        }
+    }
     println!();
 }
 
@@ -333,11 +374,16 @@ fn start_ticker() {
         while !flag.load(Ordering::Relaxed) {
             let secs = started.elapsed().as_secs();
             let slow = if secs >= 30 {
-                "  (free models can be slow; Ctrl+C stops it)"
+                "  (this can take a while; Ctrl+C stops it)"
             } else {
                 ""
             };
-            print!("\r  {}", format!("◌ thinking... {secs}s{slow}").dark_grey());
+            // Cut to one line: a second one could not be wiped again.
+            let text: String = format!("◌ thinking... {secs}s{slow}")
+                .chars()
+                .take(columns().saturating_sub(3))
+                .collect();
+            print!("\r\x1b[2K  {}", text.dark_grey());
             let _ = io::stdout().flush();
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
@@ -372,11 +418,9 @@ fn show_event(event: &AgentEvent) {
                 target
             );
             if !reason.is_empty() {
-                println!(
-                    "  {} {}",
-                    "│".dark_grey(),
-                    reason.clone().dark_grey().italic()
-                );
+                for part in fold(reason, columns().saturating_sub(5)) {
+                    println!("  {} {}", "│".dark_grey(), part.dark_grey().italic());
+                }
             }
         }
         AgentEvent::Observed {
@@ -410,7 +454,7 @@ fn show_event(event: &AgentEvent) {
         AgentEvent::Waiting { seconds } => {
             println!(
                 "    {}",
-                format!("waiting {seconds}s for the free tier's limit to reset...").dark_grey()
+                format!("waiting {seconds}s for the model's limit to reset...").dark_grey()
             );
         }
         AgentEvent::ProviderChanged { from, to } => {
@@ -532,7 +576,9 @@ fn run_goal(
     if outcome.steps.is_empty() && outcome.finished {
         println!();
         for line in triple_m_core::secrets::strip_controls(outcome.report.trim()).lines() {
-            println!("  {} {line}", "▌".with(accent()).bold());
+            for part in fold(line, columns().saturating_sub(5)) {
+                println!("  {} {part}", "▌".with(accent()).bold());
+            }
         }
         println!();
         return outcome.snapshot;
@@ -555,9 +601,10 @@ fn run_goal(
     rule();
     println!("  {}", "What the agent says".bold().with(accent()));
     println!();
-    for line in triple_m_core::secrets::strip_controls(outcome.report.trim()).lines() {
-        println!("  {line}");
-    }
+    say(
+        &triple_m_core::secrets::strip_controls(outcome.report.trim()),
+        plain,
+    );
     println!();
     println!(
         "  {}",
@@ -667,29 +714,26 @@ pub fn run(root: PathBuf) -> Result<()> {
     let mut last_snapshot: Option<String> = None;
     banner(&root, mode, steps);
     if provider == "groq" || provider == "gemini" {
-        println!(
-            "  {}",
-            "Free AI tiers have rate limits, so a goal can sometimes take a few minutes."
-                .dark_grey()
+        say(
+            "Free AI tiers have rate limits, so a goal can sometimes take a few minutes.",
+            grey,
         );
         println!();
     }
     if let Some(service) = triple_m_core::services::service(&provider) {
-        println!("  {}", service.notice.red());
+        say(service.notice, red);
         println!();
     }
     if mode == Mode::Auto {
-        println!(
-            "  {}",
-            "It will edit, delete, run programs and install without asking. A snapshot is taken before the first change. Type /ask to be asked first, or /read to stop it changing anything."
-                .red()
+        say(
+            "It will edit, delete, run programs and install without asking. A snapshot is taken before the first change. Type /ask to be asked first, or /read to stop it changing anything.",
+            red,
         );
         println!();
     }
-    println!(
-        "  {}",
-        "What it reads and the output of its commands go to your configured AI model (type /model to see which), credentials removed first. .env files and keys are never read."
-        .dark_grey()
+    say(
+        "What it reads and the output of its commands go to your configured AI model (type /model to see which), credentials removed first. .env files and keys are never read.",
+        grey,
     );
     println!();
 
@@ -781,9 +825,13 @@ pub fn run(root: PathBuf) -> Result<()> {
                         client.provider(),
                         client.model_name()
                     );
-                    println!(
-                        "  Your messages, the files it reads and the results of its commands are sent to this free cloud provider, with credentials removed first. If it is rate-limited or struggles, a second free model takes over and you are told."
-                    );
+                    match triple_m_core::services::service(client.provider()) {
+                        Some(service) => say(service.notice, plain),
+                        None => say(
+                            "Your messages, the files it reads and the results of its commands are sent to this free cloud provider, with credentials removed first. If it is rate-limited or struggles, a second free model takes over and you are told.",
+                            plain,
+                        ),
+                    }
                 }
                 SlashAction::SetMode(new_mode) => {
                     mode = new_mode;
@@ -925,6 +973,17 @@ fn parse_slash(line: &str) -> Option<SlashAction> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_lines_break_between_words_and_code_is_left_alone() {
+        assert_eq!(super::fold("one two three", 8), ["one two", "three"]);
+        assert_eq!(
+            super::fold("averyverylongword ok", 8),
+            ["averyverylongword", "ok"]
+        );
+        assert_eq!(super::fold("    let x = 1 + 2;", 8), ["    let x = 1 + 2;"]);
+        assert_eq!(super::fold("", 8), [""]);
+    }
+
     use super::*;
 
     #[test]
