@@ -48,6 +48,37 @@ fn with_settings(existing: &str, settings: &[(&str, &str)]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// What one key press or paste does to a secret that is being typed.
+#[derive(Debug, PartialEq)]
+enum Typing {
+    More,
+    Done,
+    Stopped,
+}
+
+/// Adds a key press or a paste to the text. Enter counts only once there is some text: people press
+/// Enter after a `y`, and that Enter arrives here before the key does.
+fn type_secret(text: &mut String, event: Event) -> Typing {
+    match event {
+        Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
+            KeyCode::Enter if text.trim().is_empty() => {}
+            KeyCode::Enter => return Typing::Done,
+            KeyCode::Esc => return Typing::Stopped,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Typing::Stopped
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) => text.push(c),
+            _ => {}
+        },
+        Event::Paste(p) => text.push_str(&p),
+        _ => {}
+    }
+    Typing::More
+}
+
 /// Reads a line with nothing echoed to the screen. Returns None on Ctrl-C or Escape.
 fn read_secret(prompt: &str) -> Option<String> {
     print!("{prompt}");
@@ -62,20 +93,10 @@ fn read_secret(prompt: &str) -> Option<String> {
     }
     let mut text = String::new();
     let result = loop {
-        match event::read() {
-            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
-                KeyCode::Enter => break Some(text),
-                KeyCode::Esc => break None,
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break None,
-                KeyCode::Backspace => {
-                    text.pop();
-                }
-                KeyCode::Char(c) => text.push(c),
-                _ => {}
-            },
-            Ok(Event::Paste(p)) => text.push_str(&p),
-            Ok(_) => {}
-            Err(_) => break None,
+        match event::read().map(|event| type_secret(&mut text, event)) {
+            Ok(Typing::More) => {}
+            Ok(Typing::Done) => break Some(text),
+            Ok(Typing::Stopped) | Err(_) => break None,
         }
     };
     let _ = terminal::disable_raw_mode();
@@ -204,9 +225,12 @@ pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
         if key.is_none() && key_setting(service).is_some() {
             println!("  Get a key here: {page}");
             asked = true;
-            let typed = read_secret("  Paste the key (nothing is shown): ").unwrap_or_default();
+            println!("  Paste the key, then press Enter. Nothing is shown. Esc stops.");
+            let Some(typed) = read_secret("  Key: ") else {
+                bail!("Stopped. Nothing changed.");
+            };
             if !is_plain_key(&typed) {
-                bail!("That does not look like a key. Nothing changed.");
+                bail!("That does not look like a key: it has spaces or quotes. Copy only the key and try again. Nothing changed.");
             }
             key = Some(typed);
         }
@@ -243,9 +267,7 @@ pub fn run_setup() -> Result<()> {
         bail!("setup stopped. Nothing was saved.");
     };
     if !is_plain_key(&key) {
-        bail!(
-            "that does not look like a key (empty, or it has spaces or quotes). Nothing was saved."
-        );
+        bail!("that does not look like a key (it has spaces or quotes). Nothing was saved.");
     }
     print!("Checking the key with Groq... ");
     let _ = io::stdout().flush();
@@ -358,6 +380,26 @@ pub fn run_doctor() -> Result<()> {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn an_enter_before_the_key_is_not_an_empty_key() {
+        use crossterm::event::KeyEvent;
+        let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut text = String::new();
+        // The Enter from "y, Enter" comes first, then the key, then the real Enter.
+        assert_eq!(type_secret(&mut text, press(KeyCode::Enter)), Typing::More);
+        for c in "ab-1".chars() {
+            assert_eq!(
+                type_secret(&mut text, press(KeyCode::Char(c))),
+                Typing::More
+            );
+        }
+        assert_eq!(type_secret(&mut text, press(KeyCode::Enter)), Typing::Done);
+        assert_eq!(text, "ab-1");
+        assert_eq!(type_secret(&mut text, press(KeyCode::Esc)), Typing::Stopped);
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(type_secret(&mut text, ctrl_c), Typing::Stopped);
+    }
 
     #[test]
     fn the_key_line_is_replaced_and_other_lines_kept() {

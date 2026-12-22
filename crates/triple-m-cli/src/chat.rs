@@ -403,10 +403,24 @@ pub fn test(root: &Path, cancel: Option<&AtomicBool>) -> bool {
     passed
 }
 
-/// Waits for one key: y, n or a. Anything else is ignored. Needs a terminal.
+/// Waits for one key: y, n or a. Anything else is ignored. Needs a terminal. Keys pressed before the
+/// question are thrown away, so an Enter after the last `y` does not answer this one.
 pub fn ask_key() -> char {
     if !io::stdin().is_terminal() || enable_raw_mode().is_err() {
         return 'n';
+    }
+    while matches!(event::poll(std::time::Duration::ZERO), Ok(true)) {
+        match event::read() {
+            Ok(Event::Key(key))
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let _ = disable_raw_mode();
+                return 'n';
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
     }
     let answer = loop {
         match event::read() {
