@@ -50,7 +50,7 @@ const MAX_SEARCH_FILES: usize = 20_000;
 /// Tools that change things. Each one needs approval.
 pub const CHANGE_TOOLS: &[(&str, &str)] = &[
     ("write_file", "creates or overwrites a file. Fields: \"path\" and \"content\" (the whole new file)."),
-    ("replace_text", "changes part of a file. Fields: \"path\", \"old\" (text that appears exactly once in the file) and \"new\"."),
+    ("replace_text", "changes part of a file. Fields: \"path\", \"old\" (text that appears exactly once in the file) and \"new\". Use whole lines, with the spaces at the start of each."),
     ("delete_path", "deletes a file or a folder. Field: \"path\"."),
     ("run_command", "runs one program with no shell, in the project folder. Also how you install: for example [\"cargo\", \"add\", \"serde\"] or [\"npm\", \"install\", \"left-pad\"]. Field: \"command\", a list of strings: the program, then its arguments."),
 ];
@@ -397,6 +397,28 @@ fn text_field(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// The most lines of a file shown back after an edit.
+const SHOWN_LINES: usize = 40;
+
+/// A file up to this size is shown whole when an edit does not match it.
+const SHOWN_BYTES: usize = 3_000;
+
+const COMMAND_FORM: &str = "run_command needs a \"command\" field: a list of strings, the program \
+and then its arguments, for example {\"action\": \"run_command\", \"command\": [\"python3\", \"-m\", \
+\"unittest\"], \"reason\": \"...\"}. There is no shell, so no quotes, pipes or variables.";
+
+/// Some models write the command as one line. That is fine while it is only plain words: anything
+/// a shell would treat in its own way is refused, so what runs is always what was written.
+fn plain_words(line: &str) -> Option<Vec<Value>> {
+    let plain = |c: char| c.is_alphanumeric() || " -_./:=@+,%".contains(c);
+    let words: Vec<Value> = line
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(Value::from)
+        .collect();
+    (!words.is_empty() && line.chars().all(plain)).then_some(words)
+}
+
 /// Reads a change from the model's JSON. `input` is the plain "input" field, used as the path when
 /// there is no "path" field.
 pub fn parse_mutation(name: &str, args: &Value, input: &str) -> Result<Mutation, String> {
@@ -439,12 +461,13 @@ pub fn parse_mutation(name: &str, args: &Value, input: &str) -> Result<Mutation,
         }
         "delete_path" => Ok(Mutation::Delete { path: path()? }),
         "run_command" => {
-            let list = args
-                .get("command")
-                .and_then(Value::as_array)
-                .ok_or("run_command needs a \"command\" field: a list of strings, the program and then its arguments.")?;
+            let text = text_field(args, "command").unwrap_or_else(|| input.to_string());
+            let list = match args.get("command").or_else(|| args.get("input")) {
+                Some(Value::Array(list)) => list.clone(),
+                _ => plain_words(&text).ok_or(COMMAND_FORM)?,
+            };
             let mut command = Vec::new();
-            for item in list {
+            for item in &list {
                 let part = item
                     .as_str()
                     .ok_or("every part of \"command\" must be a string.")?;
@@ -899,7 +922,11 @@ pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
             let text = read_text(&confine(root, path)?)?;
             match text.matches(old.as_str()).count() {
                 1 => Ok(()),
-                0 => Err("the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string()),
+                0 => Err(match close_lines(&text, old) {
+                    Some(lines) => format!("the \"old\" text was not found, because its spaces are not the same as in the file. The file has exactly this:\n{lines}"),
+                    None if text.len() <= SHOWN_BYTES => format!("the \"old\" text was not found. Copy it exactly, including spaces and comments. The file is now:\n{text}"),
+                    None => "the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string(),
+                }),
                 n => Err(format!(
                     "the \"old\" text appears {n} times; include more surrounding text so it appears exactly once."
                 )),
@@ -924,6 +951,61 @@ pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Some models write a line break as the two characters `\` and `n`. When the text is not in the
+/// file as written, and is there exactly once with real line breaks, that is what was meant.
+pub fn with_real_line_breaks(root: &Path, mutation: Mutation) -> Mutation {
+    let Mutation::Replace { path, old, new } = &mutation else {
+        return mutation;
+    };
+    let real = |t: &str| {
+        t.replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\\"", "\"")
+    };
+    let meant = real(old);
+    let Some(text) = confine(root, path).ok().and_then(|f| read_text(&f).ok()) else {
+        return mutation;
+    };
+    if meant == *old || text.contains(old.as_str()) || text.matches(&meant).count() != 1 {
+        return mutation;
+    }
+    Mutation::Replace {
+        path: path.clone(),
+        old: meant,
+        new: real(new),
+    }
+}
+
+/// The lines of the file that match `old` when the spaces around each line are left out, if there
+/// is exactly one such place.
+fn close_lines(text: &str, old: &str) -> Option<String> {
+    let want: Vec<&str> = old.trim().lines().map(str::trim).collect();
+    let lines: Vec<&str> = text.lines().collect();
+    if want.is_empty() || want.len() > SHOWN_LINES {
+        return None;
+    }
+    let mut found = lines
+        .windows(want.len())
+        .filter(|w| w.iter().map(|l| l.trim()).eq(want.iter().copied()));
+    match (found.next(), found.next()) {
+        (Some(place), None) => Some(place.join("\n")),
+        _ => None,
+    }
+}
+
+/// The changed lines as they are now, with one line around them. A model that left out the
+/// spaces at the start of a line sees it here, instead of finding out later.
+fn lines_after(text: &str, start: usize, len: usize) -> String {
+    let first = text[..start].matches('\n').count();
+    let last = first + text[start..start + len].matches('\n').count();
+    let from = first.saturating_sub(1);
+    text.lines()
+        .skip(from)
+        .take((last + 2 - from).min(SHOWN_LINES))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn read_text(full: &Path) -> Result<String, String> {
@@ -974,9 +1056,13 @@ pub fn apply(root: &Path, mutation: &Mutation) -> Result<String, String> {
         Mutation::Replace { path, old, new } => {
             let full = confine(root, path)?;
             let text = read_text(&full)?;
-            fs::write(&full, text.replacen(old.as_str(), new, 1))
-                .map_err(|e| format!("cannot write the file: {e}"))?;
-            Ok(format!("Changed {path}."))
+            let start = text.find(old.as_str()).unwrap_or(0);
+            let text = text.replacen(old.as_str(), new, 1);
+            fs::write(&full, &text).map_err(|e| format!("cannot write the file: {e}"))?;
+            Ok(format!(
+                "Changed {path}. These lines are now:\n{}",
+                lines_after(&text, start, new.len())
+            ))
         }
         Mutation::Delete { path } => {
             let full = confine(root, path)?;
@@ -1312,7 +1398,7 @@ mod tests {
             ""
         )
         .is_err());
-        assert!(parse_mutation("run_command", &json!({"command": "ls"}), "").is_err());
+        assert!(parse_mutation("run_command", &json!({"command": "ls; id"}), "").is_err());
         assert!(parse_mutation("run_command", &json!({"command": []}), "").is_err());
         assert!(parse_mutation("run_command", &json!({"command": ["a", 1]}), "").is_err());
         let del = parse_mutation("delete_path", &json!({}), "old.txt").unwrap();
@@ -1551,5 +1637,77 @@ mod tests {
         assert!(read_file(d.path(), "conf.txt", 204)
             .unwrap()
             .contains("after"));
+    }
+
+    #[test]
+    fn a_command_written_as_one_plain_line_is_understood() {
+        // Seen in real use: a quick model put the command in "input", as text.
+        let parse = |args: Value| {
+            let input = text_field(&args, "input").unwrap_or_default();
+            parse_mutation("run_command", &args, &input)
+        };
+        let want = Ok(Mutation::Run {
+            command: ["python3", "-m", "pytest"].map(String::from).to_vec(),
+        });
+        for args in [
+            serde_json::json!({"input": "python3 -m pytest"}),
+            serde_json::json!({"command": "python3 -m  pytest", "input": ""}),
+            serde_json::json!({"input": ["python3", "-m", "pytest"]}),
+            serde_json::json!({"command": ["python3", "-m", "pytest"]}),
+        ] {
+            assert_eq!(parse(args), want);
+        }
+        for line in [
+            "",
+            "a && b",
+            "a | b",
+            "echo $HOME",
+            "sh -c 'x y'",
+            "a > b",
+            "a\nb",
+        ] {
+            let error = parse(serde_json::json!({ "command": line })).unwrap_err();
+            assert!(error.contains("for example"), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_edit_shows_the_lines_and_a_near_miss_shows_the_right_text() {
+        // Seen in real use: a quick model left out the spaces at the start of the lines.
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("a.py"),
+            "def f(x):\n    return g(x)\n\nend = 1\n",
+        )
+        .unwrap();
+        let edit = |old: &str, new: &str| Mutation::Replace {
+            path: "a.py".into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        let shown = apply(
+            d.path(),
+            &edit("return g(x)", "if x:\n    return 0\nreturn 1"),
+        );
+        assert_eq!(
+            shown.unwrap(),
+            "Changed a.py. These lines are now:\ndef f(x):\n    if x:\n    return 0\nreturn 1\n"
+        );
+        let miss = check_mutation(d.path(), &edit("if x:\nreturn 0", "y")).unwrap_err();
+        assert!(
+            miss.ends_with("exactly this:\n    if x:\n    return 0"),
+            "{miss}"
+        );
+        let none = check_mutation(d.path(), &edit("nothing like it", "y")).unwrap_err();
+        assert!(none.contains("The file is now:\ndef f(x):"), "{none}");
+        // Line breaks written as two characters.
+        let odd = edit("def f(x):\\n    if x:", "def f(y):\\n    if y:");
+        assert!(check_mutation(d.path(), &odd).is_err());
+        let fixed = with_real_line_breaks(d.path(), odd);
+        assert_eq!(fixed, edit("def f(x):\n    if x:", "def f(y):\n    if y:"));
+        // Text that is in the file as written is left alone.
+        fs::write(d.path().join("a.py"), "print('a\\nb')\n").unwrap();
+        let same = edit("a\\nb", "a\\nc");
+        assert_eq!(with_real_line_breaks(d.path(), same.clone()), same);
     }
 }

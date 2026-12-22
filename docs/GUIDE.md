@@ -47,7 +47,7 @@ In the default and `--ask` modes it gets these extra tools: `write_file`, `repla
 - Commands start without any environment variable whose name contains KEY, TOKEN, SECRET or PASSWORD, so they do not inherit your API keys.
 - File contents it reads and the output of its commands are sent to the model, with credentials removed first. Text in a file can try to give the model orders. In autonomous mode that is a real risk, so do not point it at code you do not trust.
 - A job can be up to 2,000 letters. For more, put the details in a file and name it.
-- It stops after `--max-steps` steps (default 12, at most 25). With `--read-only` it is 8.
+- It stops after `--max-steps` steps (default 18, at most 25). With `--read-only` it is 8.
 - Limits are enforced in code, not left to the model: a fixed number of steps, a fixed tool list, and each tool checks its own input. `read_diff` serves only files in the change. `dependency_check` takes only `Cargo.toml`, `package.json` or `requirements.txt` inside the project, and does not follow links.
 - Credentials are removed from the goal and from every tool result before they are sent. Every request stays within the provider's size limit, dropping the oldest results first.
 - What it reads is sent to the model: the change and your written rules. A dependency check looks package names up on crates.io, npm or PyPI.

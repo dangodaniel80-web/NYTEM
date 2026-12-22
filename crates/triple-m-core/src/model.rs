@@ -158,15 +158,15 @@ impl ModelClient for GroqClient {
     }
 }
 
-/// Retries transient HTTP 503 overload responses briefly before failing.
-pub(crate) fn send_with_503_retry(
+/// Retries passing HTTP 502 (gateway fault), 503 (overload) and 504 (too slow) replies briefly.
+pub(crate) fn send_with_busy_retry(
     payload: &Value,
     retry_delay: std::time::Duration,
     send: &mut impl FnMut(&Value) -> Result<(u16, String), CoreError>,
 ) -> Result<(u16, String), CoreError> {
     for attempt in 0..=2 {
         let (status, text) = send(payload)?;
-        if status == 503 && attempt < 2 {
+        if matches!(status, 502..=504) && attempt < 2 {
             if !retry_delay.is_zero() {
                 std::thread::sleep(retry_delay);
             }
@@ -226,13 +226,13 @@ fn groq_chat_with(
             body["reasoning_effort"] = json!("low");
         }
     }
-    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    let (mut status, mut text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && text.contains("json_validate_failed") {
         // JSON mode could not produce an answer: ask again in plain mode.
         if let Some(object) = body.as_object_mut() {
             object.remove("response_format");
         }
-        (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+        (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     }
     if status == 400 {
         if let Some(reply) = recover_function_call(&text) {
@@ -322,20 +322,20 @@ fn gemini_chat_with(
         body["response_format"] = json!({"type": "json_object"});
         body["reasoning_effort"] = json!("low");
     }
-    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    let (mut status, mut text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && !is_gemini_key_error(&text) {
         if body.get("reasoning_effort").is_some() && is_thinking_unsupported(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+            (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
         }
         if status == 400 && !is_gemini_key_error(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("response_format");
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+            (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
         }
     }
     if status != 200 {
@@ -407,7 +407,7 @@ pub fn gemini_error_message(status: u16, body: &str) -> String {
         401 | 403 => "Gemini did not accept the key. Check GEMINI_API_KEY in your .env file.",
         404 => "Gemini does not know that model. Check GEMINI_MODEL against the model list in Google AI Studio.",
         429 => "Gemini's free tier limit was reached. Wait a minute and try again.",
-        503 => "Gemini is temporarily busy (high demand). Wait a moment and try again, or try another GEMINI_MODEL.",
+        502..=504 => "Gemini is temporarily busy (high demand). Wait a moment and try again, or try another GEMINI_MODEL.",
         _ => "Gemini could not answer.",
     };
     let tag = if status == 429 {
@@ -536,7 +536,7 @@ pub fn groq_error_message(status: u16, body: &str) -> String {
         401 | 403 => "Groq did not accept the key. Check GROQ_API_KEY in your .env file.",
         413 => "The request was too large for Groq's free tier. Review a smaller change.",
         429 => "Groq's free tier limit was reached. Wait a minute and try again, or review a smaller change.",
-        503 => "Groq is temporarily busy (high demand). Wait a moment and try again.",
+        502..=504 => "Groq is temporarily busy (high demand). Wait a moment and try again.",
         _ => "Groq could not answer.",
     };
     let tag = if status == 429 { daily_tag(body) } else { "" };

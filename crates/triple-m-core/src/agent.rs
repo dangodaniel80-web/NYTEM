@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::actions::{
     apply, can_prove, check_mutation, confine, is_change_tool, is_look_tool, list_files,
-    parse_mutation, read_file, search, Mutation, CHANGE_TOOLS, LOOK_TOOLS,
+    parse_mutation, read_file, search, with_real_line_breaks, Mutation, CHANGE_TOOLS, LOOK_TOOLS,
 };
 use crate::capabilities::{dependency_check_report, rules_check_report};
 use crate::explain::explain_repo;
@@ -39,6 +39,8 @@ use crate::snapshot;
 pub const MAX_AGENT_STEPS: usize = 8;
 /// The most steps when changes are allowed. Fixing something takes more steps than looking.
 pub const MAX_CHANGE_STEPS: usize = 25;
+/// The steps a run with changes gets when nobody chose a number.
+pub const DEFAULT_CHANGE_STEPS: usize = 18;
 /// The most bytes in one request, whatever the provider allows. Half of the provider's own
 /// limit is used when that is smaller, because every step sends the history again.
 pub const AGENT_BUDGET_CAP_BYTES: usize = 24_000;
@@ -698,6 +700,10 @@ pub fn run_agent(
 struct ChangeState {
     snapshot: Option<String>,
     changes: usize,
+    /// Files edited or deleted with a tool. Commands are not counted here.
+    edits: usize,
+    /// The last command that could prove something failed.
+    check_failed: bool,
     /// Files were changed and no command has run since. Finishing now would be a claim with
     /// no proof behind it.
     unverified: bool,
@@ -745,7 +751,7 @@ fn run_change_tool(
     config: &AgentConfig,
     on_event: &mut dyn FnMut(&AgentEvent),
 ) -> Result<String, String> {
-    let mutation = parse_mutation(name, args, input)?;
+    let mutation = with_real_line_breaks(root, parse_mutation(name, args, input)?);
     // A change that cannot run is refused without asking.
     check_mutation(root, &mutation)?;
     if !approve(&mutation) {
@@ -803,10 +809,15 @@ Try another way, or finish and explain."
     // makes the work unproven. A command that failed or timed out proves nothing, and neither
     // does one that only looks around, such as `ls`, so those leave things as they were.
     if let Mutation::Run { command } = &mutation {
-        if result.starts_with("The command finished with exit code 0") && can_prove(command) {
-            state.unverified = false;
+        if can_prove(command) {
+            let passed = result.starts_with("The command finished with exit code 0");
+            state.check_failed = !passed;
+            if passed {
+                state.unverified = false;
+            }
         }
     } else {
+        state.edits += 1;
         state.unverified = true;
     }
     Ok(result)
@@ -850,6 +861,8 @@ pub fn run_agent_with(
     let mut state = ChangeState {
         snapshot: config.continues.clone(),
         changes: 0,
+        edits: 0,
+        check_failed: false,
         unverified: false,
         verify_asked: false,
     };
@@ -859,6 +872,8 @@ pub fn run_agent_with(
     let mut bad_streak = 0usize;
 
     let git = is_git_project(root);
+    let mut last_failed: Option<Value> = None;
+    let mut failures = 0;
     for number in 1..=max_steps {
         if config.cancelled() {
             let note = "stopped by you before its next step";
@@ -964,13 +979,26 @@ object; reply with only the JSON object as plain text";
             Ok(Action::Finish { report }) => {
                 // Proof before "done": after editing, the work must be run once before the
                 // agent may finish. It is told once; after that it may finish and say so.
-                if changes_allowed && state.unverified && !state.verify_asked && number < max_steps
+                // The same when a check failed and nothing was edited: some models then say that
+                // they fixed it.
+                let untouched = state.check_failed && state.edits == 0;
+                if changes_allowed
+                    && (state.unverified || untouched)
+                    && !state.verify_asked
+                    && number < max_steps
                 {
                     state.verify_asked = true;
-                    let problem = "you changed files but no command that checks them has finished \
+                    let problem = if untouched {
+                        client.escalate();
+                        "the last check you ran failed, and no file was edited in this run. If the \
+goal is to fix it, edit the files now and run the check again. If the goal was only to look, finish \
+and do not say that anything was fixed"
+                    } else {
+                        "you changed files but no command that checks them has finished \
 successfully since (looking at files, git and installs do not count). Run \
 the project's tests or build (or another command that proves the change works) now, fix what it \
-shows, then finish. If nothing can be run, finish and say plainly that it was not verified";
+shows, then finish. If nothing can be run, finish and say plainly that it was not verified"
+                    };
                     on_event(&AgentEvent::Invalid {
                         number,
                         problem: problem.to_string(),
@@ -985,7 +1013,13 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                     });
                     continue;
                 }
-                let (report, n) = redact(&report);
+                let (mut report, n) = redact(&report);
+                if untouched && config.continues.is_none() {
+                    report.insert_str(
+                        0,
+                        "Checked by Triple M: no file was edited, and the last check failed.\n\n",
+                    );
+                }
                 return AgentOutcome {
                     steps,
                     report,
@@ -1004,6 +1038,10 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                 args,
             }) => {
                 bad_streak = 0;
+                let mut call = args.clone();
+                if let Some(fields) = call.as_object_mut() {
+                    fields.remove("reason");
+                }
                 // With two models, the quick one looks around and edits, and the strong one
                 // decides what to change. It is asked once, when enough is known to edit.
                 let edit = is_change_tool(&name) && name != "run_command";
@@ -1081,6 +1119,13 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                     Ok(text) => (text, false),
                     Err(message) => (message, true),
                 };
+                // The very same step failing twice means this model is stuck: let the strong one try.
+                // So does a third failed step of any kind.
+                failures += usize::from(failed);
+                if failed && (failures >= 3 || last_failed.as_ref() == Some(&call)) {
+                    client.escalate();
+                }
+                last_failed = failed.then_some(call);
                 let (clean, n) = redact(&observation);
                 removed += n;
                 let (mut kept, cut) = cap(&clean, OBSERVATION_LIMIT_BYTES);
@@ -1136,9 +1181,16 @@ object as described."
 
     // Out of steps: ask once for the report.
     on_event(&AgentEvent::Finalising);
+    // A model may believe it made the changes it only planned, so it is told, and so is the person.
+    let nothing_changed = changes_allowed && state.edits == 0 && config.continues.is_none();
+    let last_line = if nothing_changed {
+        format!("{FINAL_LINE} No file was edited in this run, so do not say that you fixed or changed anything.")
+    } else {
+        FINAL_LINE.to_string()
+    };
     let request = ChatRequest {
         system: system_prompt(changes_allowed, config.friendly, git),
-        user: build_user_with(&goal_text, &context, &steps, budget, FINAL_LINE),
+        user: build_user_with(&goal_text, &context, &steps, budget, &last_line),
     };
     calls += 1;
     on_event(&AgentEvent::Thinking {
@@ -1148,17 +1200,25 @@ object as described."
         Ok(reply) => {
             let text = match parse_action(&reply) {
                 Ok(Action::Finish { report }) => report,
-                _ => reply.trim().to_string(),
+                // Asked for a report, it chose one more step. That is no report.
+                Ok(Action::Tool { .. }) => String::new(),
+                Err(_) => reply.trim().to_string(),
             };
-            let (report, n) = redact(&text);
+            let (mut report, n) = redact(&text);
+            if nothing_changed && !report.trim().is_empty() {
+                report.insert_str(
+                    0,
+                    "Checked by Triple M: no file was edited in this run.\n\n",
+                );
+            }
             if report.trim().is_empty() {
                 return AgentOutcome {
-                    report: fallback_report(&steps, "it sent an empty reply"),
+                    report: fallback_report(&steps, "it did not send one"),
                     steps,
                     finished: false,
                     model_calls: calls,
                     credentials_removed: removed + n,
-                    note: Some("the final reply was empty".to_string()),
+                    note: Some("it used its steps and wrote no report".to_string()),
                     snapshot: state.snapshot,
                     changes: state.changes,
                 };
@@ -2041,6 +2101,68 @@ mod tests {
                 .escalated
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// A client that repeats one failing step until the stronger model takes over.
+    struct Stuck(Weak);
+    impl ModelClient for Stuck {
+        fn provider(&self) -> &str {
+            self.0.provider()
+        }
+        fn complete(&self, request: &ChatRequest) -> Result<String, CoreError> {
+            let calls = self.0.sent.lock().unwrap().len();
+            let reply = self.0.complete(request)?;
+            // The reason differs each time; the step itself does not.
+            Ok(if reply == FINISH {
+                reply
+            } else {
+                format!(r#"{{"action":"read_file","input":"missing.txt","reason":"try {calls}"}}"#)
+            })
+        }
+        fn escalate(&self) -> bool {
+            self.0.escalate()
+        }
+    }
+
+    #[test]
+    fn the_same_failing_step_twice_moves_to_the_stronger_model() {
+        let d = tempfile::tempdir().unwrap();
+        let client = Stuck(Weak {
+            escalated: false.into(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let outcome = run_agent(d.path(), "go", &client, &fast(), &mut |_| {});
+        assert!(outcome.finished, "{:?}", outcome.note);
+        assert_eq!(
+            outcome.steps.len(),
+            2,
+            "two failures, then the strong model"
+        );
+    }
+
+    #[test]
+    fn a_claimed_fix_with_no_edit_and_a_failed_check_is_sent_back() {
+        // Seen in real use: the tests failed, nothing was edited, and the model said "all pass".
+        let d = scratch();
+        let check = r#"{"action":"run_command","command":["cargo","no-such-command"]}"#;
+        let lie = r#"{"action":"finish","report":"All fixed."}"#;
+        let (outcome, _, _) = run_changes(d.path(), &[check, lie, lie], true);
+        assert!(outcome.steps[1].observation.contains("no file was edited"));
+        assert!(outcome
+            .report
+            .starts_with("Checked by Triple M: no file was edited, and the last check failed."));
+    }
+
+    #[test]
+    fn a_run_that_changed_nothing_cannot_report_a_fix() {
+        let d = scratch();
+        let mut replies = vec![r#"{"action":"read_file","input":"missing.txt"}"#; MAX_AGENT_STEPS];
+        replies.push(r#"{"action":"finish","report":"Fixed three bugs."}"#);
+        let (outcome, _, _) = run_changes(d.path(), &replies, true);
+        assert!(!outcome.finished);
+        assert!(outcome
+            .report
+            .starts_with("Checked by Triple M: no file was edited"));
     }
 
     #[test]
