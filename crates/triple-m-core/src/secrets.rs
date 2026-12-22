@@ -26,6 +26,7 @@ fn patterns() -> &'static [Regex] {
             r"sk-ant-[A-Za-z0-9_\-]{20,}",
             r"sk-[A-Za-z0-9]{32,}",
             r"gsk_[A-Za-z0-9]{20,}",
+            r"nvapi-[A-Za-z0-9_\-]{20,}",
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
             r"sk-proj-[A-Za-z0-9_\-]{20,}",
             r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
@@ -150,6 +151,7 @@ mod tests {
             format!("sk-ant-{}", "c".repeat(20)),
             format!("sk-{}", "d".repeat(32)),
             format!("gsk_{}", "f".repeat(20)),
+            format!("nvapi-{}", "a1_-".repeat(16)),
             format!("xox{}-{}", "b", "e".repeat(10)),
             format!("-----BEGIN {}PRIVATE KEY-----", "RSA "),
         ];
