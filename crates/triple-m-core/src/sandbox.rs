@@ -392,6 +392,8 @@ mod tests {
     #[test]
     fn a_command_cannot_leave_the_project_or_read_keys() {
         if !available() {
+            // Every Mac has it, so there a missing sandbox is a mistake. Linux depends on the kernel.
+            assert!(!cfg!(target_os = "macos"), "the sandbox did not start");
             eprintln!("no sandbox on this system, so nothing was tested");
             return;
         }
