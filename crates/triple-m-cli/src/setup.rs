@@ -28,17 +28,21 @@ fn config_path_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
     Some(base.join("triple-m").join("config.env"))
 }
 
-/// The file's text with the `GROQ_API_KEY` line set to `key`, keeping every other line.
-pub fn with_key(existing: &str, key: &str) -> String {
+/// The file's text with these settings changed, keeping every other line.
+fn with_settings(existing: &str, settings: &[(&str, &str)]) -> String {
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| {
-            let t = l.trim_start();
-            !(t.starts_with("GROQ_API_KEY=") || t.starts_with("GROQ_API_KEY ="))
+            let name = l.split('=').next().unwrap_or("").trim();
+            !settings.iter().any(|(changed, _)| *changed == name)
         })
         .map(str::to_string)
         .collect();
-    lines.push(format!("GROQ_API_KEY={key}"));
+    lines.extend(
+        settings
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
     lines.join("\n") + "\n"
 }
 
@@ -77,12 +81,21 @@ fn read_secret(prompt: &str) -> Option<String> {
     result.map(|t| t.trim().to_string())
 }
 
-pub fn save_key(path: &std::path::Path, key: &str) -> Result<()> {
+/// Whether a key can be written to the settings file as it is. A quote, `$`, `#` or `\\` would be
+/// read back as something else.
+pub fn is_plain_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"\"'`$#\\".contains(c))
+}
+
+pub fn save_settings(path: &std::path::Path, settings: &[(&str, &str)]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let old = std::fs::read_to_string(path).unwrap_or_default();
-    let text = with_key(&old, key);
+    let text = with_settings(&old, settings);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -114,8 +127,10 @@ pub fn run_setup() -> Result<()> {
     let Some(key) = read_secret("Groq key: ") else {
         bail!("setup stopped. Nothing was saved.");
     };
-    if key.is_empty() || key.contains(char::is_whitespace) {
-        bail!("that does not look like a key (empty or has spaces). Nothing was saved.");
+    if !is_plain_key(&key) {
+        bail!(
+            "that does not look like a key (empty, or it has spaces or quotes). Nothing was saved."
+        );
     }
     print!("Checking the key with Groq... ");
     let _ = io::stdout().flush();
@@ -123,7 +138,7 @@ pub fn run_setup() -> Result<()> {
         Ok(()) => println!("accepted."),
         Err(e) => bail!("{e} Nothing was saved."),
     }
-    save_key(&path, &key)?;
+    save_settings(&path, &[("GROQ_API_KEY", &key)])?;
     println!("Saved in {}", path.display());
     println!("The key is only in that file in your own user folder. It is never printed or sent anywhere except Groq.");
     println!();
@@ -172,7 +187,8 @@ pub fn run_doctor() -> Result<()> {
         .trim()
         .to_ascii_lowercase();
     // The Groq key is only tested when Groq is in use.
-    if provider != "gemini" {
+    let service = triple_m_core::services::service(&provider);
+    if provider != "gemini" && service.is_none() {
         if let Some(key) = get("GROQ_API_KEY") {
             match triple_m_core::model::check_groq_key(key.trim()) {
                 Ok(()) => println!("[ok]   Groq key accepted"),
@@ -188,6 +204,10 @@ pub fn run_doctor() -> Result<()> {
             println!("[ok]   model: {} ({})", c.provider(), c.model_name());
             if c.provider() == "gemini" {
                 println!("[info] the Gemini key is not tested here; send a message to try it");
+            }
+            if let Some(service) = service {
+                println!("[info] {}", service.notice);
+                println!("[info] it is not tested here; send a message to try it");
             }
         }
         Err(e) => {
@@ -226,9 +246,11 @@ mod tests {
 
     #[test]
     fn the_key_line_is_replaced_and_other_lines_kept() {
-        let out = with_key("A=1\nGROQ_API_KEY=old\nB=2\n", "new");
-        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\n");
-        assert_eq!(with_key("", "k"), "GROQ_API_KEY=k\n");
+        let new = [("GROQ_API_KEY", "new"), ("TRIPLE_M_PROVIDER", "auto")];
+        let out = with_settings("A=1\nGROQ_API_KEY = old\nB=2\n", &new);
+        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\nTRIPLE_M_PROVIDER=auto\n");
+        assert_eq!(with_settings("", &new[..1]), "GROQ_API_KEY=new\n");
+        assert!(is_plain_key("sk-ab_C.9") && !is_plain_key("a\nB=1") && !is_plain_key("a$b"));
     }
 
     #[test]

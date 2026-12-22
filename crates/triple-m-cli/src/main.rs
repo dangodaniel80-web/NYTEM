@@ -20,6 +20,7 @@ use triple_m_core::proof::{run_proven, ProvenOutcome};
 use triple_m_core::rules::{self, RULES_FILE};
 use triple_m_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
 
+use triple_m_core::services::service;
 use triple_m_core::{
     builtin_registry, check_dependencies, client_from_settings, run_plan_blocking, Backlog,
     Capability, ChangeExplain, DiffReview, Limits, Outcome, Registry, RulesReview, Step,
@@ -32,7 +33,7 @@ use triple_m_core::{
     about = "An AI agent that solves everyday developer problems."
 )]
 struct Cli {
-    /// Offline mode: no model is used and no package registry is asked, so triple-m itself
+    /// Offline mode: no cloud model is used and no package registry is asked, so triple-m itself
     /// sends nothing out. Only the offline checks work (rules, snapshots, restore, checks).
     /// Same as setting TRIPLE_M_LOCAL_ONLY=1.
     #[arg(long, global = true)]
@@ -198,6 +199,17 @@ fn main() -> Result<()> {
     // Settings and keys may come from a .env file in the folder the command runs in.
     // Only the .env in the folder you run from. `dotenvy::dotenv()` would also search parent
     // folders, so a file you never saw could change your settings.
+    // A model you chose in your own settings that is paid, a trial or on this computer comes first
+    // of all: a project must not be able to move your code from your computer to a cloud.
+    let own = setup::config_path().and_then(|path| dotenvy::from_path_iter(path).ok());
+    let chosen = own.and_then(|settings| {
+        settings
+            .flatten()
+            .find(|(name, value)| name == PROVIDER && service(value).is_some())
+    });
+    if let Some((name, value)) = chosen.filter(|_| std::env::var_os(PROVIDER).is_none()) {
+        std::env::set_var(name, value);
+    }
     load_project_env(Path::new(".env"));
     // Then the key saved by `triple-m setup`. Real environment variables and the project .env
     // come first: dotenvy never overrides a variable that is already set.
@@ -240,6 +252,16 @@ fn main() -> Result<()> {
     }
 }
 
+const PROVIDER: &str = "TRIPLE_M_PROVIDER";
+
+/// Whether a project's `.env` may give this variable this value. It may not turn on a paid, trial
+/// or local model: that would spend your money, or send code somewhere you did not choose.
+fn project_may_set(name: &str, value: &str) -> bool {
+    is_own_setting(name)
+        && !(name == PROVIDER && service(value).is_some())
+        && !["TRIPLE_M_LOCAL_MODEL", "TRIPLE_M_LOCAL_PORT"].contains(&name)
+}
+
 /// Whether a project's `.env` may set this variable. Only triple-m's own settings: the file
 /// belongs to the project, which you may have only just downloaded. Taking everything from it
 /// would let it set `HTTPS_PROXY` and `SSL_CERT_FILE` and so read your key on its way out, and
@@ -258,7 +280,9 @@ fn load_project_env(path: &Path) {
     };
     // Lines that cannot be read are skipped: the file may hold things meant for other programs.
     for (name, value) in entries.flatten() {
-        if is_own_setting(&name) && std::env::var_os(&name).is_none() {
+        if is_own_setting(&name) && !project_may_set(&name, &value) {
+            eprintln!("The .env file in this folder tried to set {name}. That is only allowed in your own settings file, so it was ignored.");
+        } else if is_own_setting(&name) && std::env::var_os(&name).is_none() {
             std::env::set_var(&name, value);
         }
     }
@@ -632,6 +656,9 @@ fn run_agent_command(
     let default_steps = if changes { 12 } else { MAX_AGENT_STEPS };
     let steps_limit = max_steps.unwrap_or(default_steps);
     println!("Agent, using {provider}.");
+    if let Some(service) = service(&provider) {
+        println!("{}", service.notice);
+    }
     println!("Goal: {goal}");
     let upper = if changes {
         MAX_CHANGE_STEPS
@@ -879,7 +906,23 @@ fn run_model_step(capability: Box<dyn Capability>, root: &Path, reason: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::is_own_setting;
+    use super::{is_own_setting, project_may_set};
+
+    #[test]
+    fn a_project_cannot_turn_on_a_model_that_costs_money_or_moves_your_code() {
+        for value in ["qwen", "NVIDIA", " local ", "ollama"] {
+            assert!(!project_may_set("TRIPLE_M_PROVIDER", value), "{value}");
+        }
+        assert!(project_may_set("TRIPLE_M_PROVIDER", "groq"));
+        for name in [
+            "QWEN_API_KEY",
+            "QWEN_MODEL",
+            "NVIDIA_API_KEY",
+            "TRIPLE_M_LOCAL_PORT",
+        ] {
+            assert!(!project_may_set(name, "x"), "{name}");
+        }
+    }
 
     #[test]
     fn a_project_env_file_sets_only_triple_m_settings() {

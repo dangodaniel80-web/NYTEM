@@ -208,7 +208,7 @@ fn banner(root: &Path, mode: Mode, steps: usize) {
     line("steps", format!("up to {steps} per goal"));
     line(
         "privacy",
-        "free cloud model, credentials removed first (/model)".to_string(),
+        "credentials are removed before anything goes to the model (/model)".to_string(),
     );
     println!();
     println!(
@@ -672,6 +672,10 @@ pub fn run(root: PathBuf) -> Result<()> {
             "Free AI tiers have rate limits, so a goal can sometimes take a few minutes."
                 .dark_grey()
         );
+        println!();
+    }
+    if let Some(service) = triple_m_core::services::service(&provider) {
+        println!("  {}", service.notice.red());
         println!();
     }
     if mode == Mode::Auto {

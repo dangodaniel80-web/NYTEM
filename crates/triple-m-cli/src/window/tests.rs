@@ -104,7 +104,7 @@ impl Window {
 fn nothing_works_without_the_key_and_the_link_works_once() {
     let w = Window::open(None, &[]);
     for path in [
-        "goal", "answer", "stop", "mode", "undo", "folders", "project", "key",
+        "goal", "answer", "stop", "mode", "undo", "folders", "project", "model",
     ] {
         let (status, _) = w.post(&format!("/api/{path}"), &[(KEY_HEADER, "wrong")], json!({}));
         assert_eq!(status, 401, "{path}");
@@ -416,4 +416,19 @@ fn try_it() {
     let w = Window::open(Some(folder.join("project")), &replies);
     println!("LINK {}/#{}", w.base, w.code);
     std::thread::sleep(Duration::from_secs(100));
+}
+
+#[test]
+fn a_paid_model_is_not_chosen_without_a_clear_yes() {
+    let window = Window::open(None, &[]);
+    let key = window.enter();
+    let headers = [("X-Triple-M-Key", key.as_str())];
+    let choose = |body: Value| window.post("/api/model", &headers, body);
+    let (status, body) = choose(json!({ "model": "qwen", "key": "k" }));
+    assert_eq!(status, 400);
+    assert!(body.to_string().contains("tick the box"), "{body}");
+    assert_eq!(choose(json!({ "model": "other", "key": "k" })).0, 400);
+    // A line break would add a setting of its own to the file.
+    let two = json!({ "model": "groq", "key": "k\nTRIPLE_M_PROVIDER=qwen" });
+    assert_eq!(choose(two).0, 400);
 }

@@ -14,25 +14,30 @@
     <path class="near" d="M2 2h3v1h1v1h1V3h1V2h3v8H9V6H8v1H7v1H6V7H5V6H4v4H2z"/>
   </svg>
   <strong>Triple M</strong>
+  <button id="model-now" type="button" class="quiet" hidden></button>
   <button id="folder" type="button" class="quiet" hidden></button>
 </header>
 <p id="alert" role="alert" hidden></p>
 
 <main>
   <section id="need-key" class="setup" hidden>
-    <h1>Connect the free AI model</h1>
-    <p>Triple M uses a free model from Groq. You need a key, which is like a password for it. It costs nothing and needs no card.</p>
-    <ol>
-      <li>Open <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a> and sign in.</li>
-      <li>Press “Create API Key” and copy it.</li>
-      <li>Paste it here.</li>
-    </ol>
+    <h1>Choose the AI model</h1>
     <form id="key-form">
-      <label for="key">Groq key</label>
-      <input id="key" type="password" autocomplete="off" spellcheck="false" required>
-      <button type="submit" class="main">Save key</button>
+      <label for="model">Model</label>
+      <select id="model"><option value="groq">Groq: free, for most people</option></select>
+      <p id="model-note"></p>
+      <ol id="steps"></ol>
+      <div id="key-row">
+        <label for="key">Key</label>
+        <input id="key" type="password" autocomplete="off" spellcheck="false">
+      </div>
+      <label id="understood-row" class="tick" hidden><input id="understood" type="checkbox"> I understand</label>
+      <div class="row">
+        <button id="save-model" type="submit" class="main">Use this model</button>
+        <button id="keep-model" type="button" hidden>Keep the current one</button>
+      </div>
     </form>
-    <p class="small">The key is saved on this computer and sent only to Groq. The files Triple M reads for you are sent to Groq too, with passwords and keys taken out first.</p>
+    <p class="small">A key is like a password for the model. It is saved on this computer and sent only to that company. Passwords and keys in your files are taken out before anything is sent.</p>
   </section>
 
   <section id="need-folder" class="setup" hidden>

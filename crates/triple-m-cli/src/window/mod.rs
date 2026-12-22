@@ -3,7 +3,7 @@
 //! A small server on this computer only. The threats and the defences are written down in
 //! docs/superpowers/specs/2026-12-22-proof-and-window-design.md; the tests at the end check them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS};
 use triple_m_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
 use triple_m_core::secrets::strip_controls;
+use triple_m_core::services::{service, ServiceClient, SERVICES};
 use triple_m_core::{client_from_settings, snapshot, CoreError, ModelClient};
 
 const PAGE: &str = include_str!("index.html");
@@ -42,8 +43,9 @@ const STEPS: usize = 20;
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// Makes the model client. The argument is a Groq key saved in this window, if there is one.
-type MakeClient =
-    Box<dyn Fn(Option<&str>) -> Result<Box<dyn ModelClient>, CoreError> + Send + Sync>;
+type MakeClient = Box<
+    dyn Fn(&HashMap<&'static str, String>) -> Result<Box<dyn ModelClient>, CoreError> + Send + Sync,
+>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,7 +92,8 @@ struct Inner {
     answer: Option<Answer>,
     receipt: Option<Receipt>,
     history: Vec<String>,
-    groq_key: Option<String>,
+    /// The model chosen in this window, on top of the settings it started with.
+    settings: HashMap<&'static str, String>,
     entry_code: Option<String>,
     last_seen: Instant,
 }
@@ -157,7 +160,7 @@ impl App {
                 answer: None,
                 receipt,
                 history: Vec::new(),
-                groq_key: None,
+                settings: HashMap::new(),
                 entry_code: Some(random_text()?),
                 last_seen: Instant::now(),
             }),
@@ -343,7 +346,7 @@ fn router(app: Shared) -> Router {
         .route("/api/undo", post(undo))
         .route("/api/folders", post(folders))
         .route("/api/project", post(project))
-        .route("/api/key", post(save_key))
+        .route("/api/model", post(choose_model))
         .route_layer(middleware::from_fn_with_state(app.clone(), need_key));
     Router::new()
         .route("/", get(|| page("text/html; charset=utf-8", PAGE)))
@@ -456,14 +459,23 @@ async fn enter(State(app): State<Shared>, Json(body): Json<Enter>) -> Response {
 
 async fn state(State(app): State<Shared>) -> Json<Value> {
     let inner = app.lock();
-    let ready = (app.make_client)(inner.groq_key.as_deref());
+    let ready = (app.make_client)(&inner.settings);
+    let model = ready.as_ref().ok().map(|c| c.provider().to_string());
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "project": inner.project.as_ref().map(|p| p.display().to_string()),
         "mode": inner.mode,
         "running": inner.running,
         "ready": ready.is_ok(),
-        "model": ready.as_ref().ok().map(|c| c.provider().to_string()),
+        "model_name": ready.as_ref().ok().map(|c| c.model_name().to_string()),
+        "model_label": model.as_deref().and_then(service).map(|s| s.label),
+        "model": model,
+        "services": SERVICES.iter().map(|s| json!({
+            "name": s.name,
+            "label": s.label,
+            "notice": s.notice,
+            "needs_key": s.key_setting.is_some(),
+        })).collect::<Vec<_>>(),
         "why_not_ready": ready.err().map(|e| e.to_string()),
         "lines": inner.lines,
         "question": inner.question,
@@ -496,7 +508,7 @@ async fn goal(State(app): State<Shared>, Json(body): Json<Goal>) -> Response {
         let Some(root) = inner.project.clone() else {
             return refuse(StatusCode::BAD_REQUEST, "Choose a project folder first.");
         };
-        let client = match (app.make_client)(inner.groq_key.as_deref()) {
+        let client = match (app.make_client)(&inner.settings) {
             Ok(client) => client,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e.to_string()),
         };
@@ -755,32 +767,76 @@ async fn project(State(app): State<Shared>, Json(body): Json<Folder>) -> Respons
 }
 
 #[derive(Deserialize)]
-struct NewKey {
+struct NewModel {
+    /// `groq`, or the name of a service.
+    model: String,
+    #[serde(default)]
     key: String,
+    /// The person said they understand what this one costs or shares.
+    #[serde(default)]
+    understood: bool,
 }
 
-/// Checks a Groq key with Groq and saves it in your own settings file. It is never sent back.
-async fn save_key(State(app): State<Shared>, Json(body): Json<NewKey>) -> Response {
-    let key = body.key.trim().to_string();
-    if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return refuse(StatusCode::BAD_REQUEST, "That does not look like a key.");
+/// Checks a model and its key, and saves the choice in your own settings file. The key is never
+/// sent back to the page.
+async fn choose_model(State(app): State<Shared>, Json(body): Json<NewModel>) -> Response {
+    let service = service(&body.model);
+    if service.is_none() && body.model != "groq" {
+        return refuse(StatusCode::BAD_REQUEST, "Choose a model from the list.");
     }
-    if triple_m_core::model::local_only() {
+    if service.is_some() && !body.understood {
         return refuse(
             StatusCode::BAD_REQUEST,
-            "Offline mode is on, so no AI model can be used. Start Triple M without it.",
+            "Read the note, then tick the box to use this model.",
         );
     }
-    let saved = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        triple_m_core::model::check_groq_key(&key)?;
+    let key = body.key.trim().to_string();
+    let key_name = service.map_or(Some("GROQ_API_KEY"), |s| s.key_setting);
+    if key_name.is_some() && !crate::setup::is_plain_key(&key) {
+        return refuse(StatusCode::BAD_REQUEST, "That does not look like a key.");
+    }
+    if triple_m_core::model::local_only() && service.is_none_or(|s| s.name != "local") {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "Offline mode is on, so only a model on this computer can be used.",
+        );
+    }
+    {
+        let inner = app.lock();
+        if inner.running {
+            return refuse(
+                StatusCode::CONFLICT,
+                "Wait until it is done, or stop it first.",
+            );
+        }
+    }
+    let mut settings = vec![("TRIPLE_M_PROVIDER", service.map_or("auto", |s| s.name))];
+    settings.extend(key_name.map(|name| (name, key.as_str())));
+    let settings: Vec<(&'static str, String)> = settings
+        .into_iter()
+        .map(|(name, value)| (name, value.to_string()))
+        .collect();
+    let saved = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let get = |name: &str| {
+            let new = settings.iter().find(|(n, _)| *n == name);
+            new.map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+        };
+        match service {
+            Some(service) => ServiceClient::from_settings(service, &get)
+                .and_then(|client| client.check())
+                .map_err(|e| e.to_string())?,
+            None => triple_m_core::model::check_groq_key(&key)?,
+        }
         let path = crate::setup::config_path().ok_or("Your settings folder was not found.")?;
-        crate::setup::save_key(&path, &key).map_err(|e| e.to_string())?;
-        Ok(key)
+        let plain: Vec<(&str, &str)> = settings.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        crate::setup::save_settings(&path, &plain).map_err(|e| e.to_string())?;
+        Ok(settings)
     })
     .await;
     match saved {
-        Ok(Ok(key)) => {
-            app.lock().groq_key = Some(key);
+        Ok(Ok(settings)) => {
+            app.lock().settings.extend(settings);
             Json(json!({})).into_response()
         }
         Ok(Err(message)) => refuse(StatusCode::BAD_REQUEST, &plain_reason(&message)),
@@ -816,9 +872,9 @@ pub fn run(root: Option<PathBuf>, open: bool) -> Result<()> {
         },
         None => None,
     };
-    let make: MakeClient = Box::new(|key| {
+    let make: MakeClient = Box::new(|chosen| {
         client_from_settings(|name| {
-            let own = key.filter(|_| name == "GROQ_API_KEY").map(str::to_string);
+            let own = chosen.get(name).cloned();
             own.or_else(|| std::env::var(name).ok())
         })
     });

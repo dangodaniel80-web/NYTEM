@@ -96,15 +96,29 @@ cargo build --release -p triple-m-cli
 
 The program is `target/release/triple-m` (`triple-m.exe` on Windows). Tests: `cargo test --workspace`.
 
-## Free models
+## Models
 
-triple-m is free to run and uses free cloud models only. Nothing is paid, and there is no local model server to install.
+triple-m starts with a free cloud model, and nothing costs money unless you turn it on yourself. In the browser window, press **Model** at the top to change it. In the terminal, put the settings below in your own settings file (`%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` elsewhere).
+
+| Setting | Model | Cost | Where your code goes |
+|---|---|---|---|
+| `TRIPLE_M_PROVIDER=auto` | Groq or Gemini | Free | Groq or Google |
+| `TRIPLE_M_PROVIDER=local` | `qwen4:35b-a3b` with [Ollama](https://ollama.com) | Free | Stays on your computer |
+| `TRIPLE_M_PROVIDER=qwen` and `QWEN_API_KEY` | `qwen4-max` | **Paid** | Alibaba Cloud |
+| `TRIPLE_M_PROVIDER=nvidia` and `NVIDIA_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b` | Free trial, for testing only | NVIDIA, which may use it to improve its products |
+
+- **Paid, trial and local models are used only when you choose them.** `auto` never picks one, not even as a backup, and a project's `.env` cannot switch one on.
+- **Qwen on Alibaba Cloud.** Use a key from the Singapore region of Model Studio. One job can make up to 25 calls, and thinking is billed too. New accounts may get a free amount: turn on "Free Quota Only" there if you do not want to be billed after it. `QWEN_MODEL=qwen4-35b-a3b` is a much cheaper model on the same key.
+- **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `TRIPLE_M_LOCAL_MODEL` picks a smaller one, and `TRIPLE_M_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
+- **Not tested yet with the real services:** the Qwen, NVIDIA and local models were tested against stand-ins only.
+
+The free cloud models:
 
 - **Groq (free tier), the default.** Create a free key yourself at https://console.groq.com and put `GROQ_API_KEY` in `.env`. The default model is `qwen/qwen3.8-27b`. It is on Groq's own model list, and it followed this program's edit instructions in testing. `openai/gpt-oss-120b` is a second strong free model with its own daily limit.
 - **Gemini (free tier).** Create a free key in [Google AI Studio](https://aistudio.google.com) and set `TRIPLE_M_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` (copy a current model name from AI Studio, such as `gemini-3.5-flash-lite`; some models have tighter daily free limits or temporary high-demand errors, so switch to another free model if one is busy). Put these in `%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` on Mac/Linux, or a `.env` file in your project (keep `.env` in `.gitignore`).
 - **Power level.** The models run on the provider's computers, so your own PC's size does not matter. `TRIPLE_M_POWER=high` uses the largest free model (`openai/gpt-oss-120b`), `balanced` (default) uses `qwen/qwen3.8-27b`, and `low` uses the lightest and quickest (`openai/gpt-oss-20b`). `GROQ_MODEL` overrides it. `/model` shows which one is answering.
 - **`TRIPLE_M_PROVIDER=auto` (the default).** Uses Groq first. If it is rate-limited or keeps giving unusable replies, a second free model takes over (Gemini if you set it up, otherwise the second Groq model), and the screen tells you. When a free model hits its limit mid-run, the two models take turns. A daily limit is not waited for, because it will not clear in a minute.
-- **Offline mode.** `triple-m --local-only ...` or `TRIPLE_M_LOCAL_ONLY=1` uses no model and asks no package registry, so triple-m itself sends nothing out. Only the offline checks work (`rules`, `snapshot`, `restore`, `checks`). A program the agent runs on your say-so can still use the network.
+- **Offline mode.** `triple-m --local-only ...` or `TRIPLE_M_LOCAL_ONLY=1` uses no cloud model and asks no package registry, so triple-m itself sends nothing out. The offline checks work (`rules`, `snapshot`, `restore`, `checks`), and so does a model on your own computer. A program the agent runs on your say-so can still use the network.
 
 triple-m is an agent that checks, reviews, explains and edits a project and keeps safety snapshots. It is not a code generator.
 
@@ -203,13 +217,13 @@ cargo run -p triple-m-cli -- run dependency-check=Cargo.toml rules-check=path/to
 cargo run -p triple-m-cli -- review --root path/to/repo
 ```
 
-- **Free only.** Two providers are allowed:
+- **Free by default.** These two are free. [Models](#models) lists the others:
   - `groq` (cloud, free tier): set `TRIPLE_M_PROVIDER=groq` and `GROQ_API_KEY`. Create the key yourself at https://console.groq.com. The diff is sent to Groq, so check its data policy before reviewing private code. Set `GROQ_MODEL` to change the model (default `qwen/qwen3.8-27b`).
   - `gemini` (cloud, free tier): set `TRIPLE_M_PROVIDER=gemini`, `GEMINI_API_KEY` (create it yourself in Google AI Studio) and `GEMINI_MODEL`. There is no built-in default model, because Google renames them: copy a current name from AI Studio (for example `gemini-3.5-flash-lite`). It uses Google's [OpenAI-compatible endpoint](https://ai.google.dev/gemini-api/docs/openai). Your code is sent to Google, so check its data policy. Free-tier rate and daily limits vary by model in AI Studio.
-  - Anthropic is disabled in this build because it is paid.
+  - Anthropic is disabled in this build.
 - Credentials are removed from the diff before it is sent. The diff is capped at 12 KB, because Groq's free tier allows only about 8,000 tokens a minute. A cut diff is reported.
 - The command says which provider receives the diff before it runs.
-- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start. Only triple-m's own settings are taken from it (`TRIPLE_M_...`, `GROQ_...`, `GEMINI_...`, `RUST_LOG`).
+- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start. Only triple-m's own settings are taken from it (`TRIPLE_M_...`, `GROQ_...`, `GEMINI_...`, `RUST_LOG`). It cannot choose a paid, trial or local model: that goes in your own settings file.
 
 ## Check a change against written rules
 

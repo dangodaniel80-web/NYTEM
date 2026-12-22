@@ -21,7 +21,8 @@ whether to build a desktop app now. Their words: finish the setup, functions and
 ## Non-goals
 - Not a code generator. It checks, reviews, explains, edits and runs; it does not invent programs.
 - No paid tier, no hosted service that costs money to run, no shared API key.
-- No local model server (Ollama was removed on purpose).
+- ~~No local model server~~ Changed on 2026-12-22 by the owner: paid models and a model on your own
+  computer are allowed, when the person turns them on. Free cloud models stay the default.
 
 ## Anti-goals (a failure even if it "works")
 - A shared key or a hosted proxy that could be abused and costs money (my call: every user

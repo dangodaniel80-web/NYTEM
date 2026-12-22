@@ -21,6 +21,7 @@ pub mod rules;
 pub mod rules_review;
 pub mod runner;
 pub mod secrets;
+pub mod services;
 pub mod snapshot;
 
 #[cfg(test)]

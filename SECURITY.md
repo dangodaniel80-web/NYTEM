@@ -30,9 +30,13 @@ What is not: this is not a sandbox. An approved command runs with your own permi
 
 To prove its work, triple-m runs the project's tests before and after the agent changes something. Tests are code from the project, so in a project you did not write, look at them first. With `--ask` you are asked before they run. The refusal list applies to them too.
 
+## Paid, trial and local models
+
+These are used only when you choose them, in the window or in your own settings file. `auto` never uses one, even as a backup. A project's `.env` cannot choose one, give its key or change its address, and it cannot move you from one to a cloud model. The addresses are fixed in the program. Each reply has a size limit, but triple-m does not track what you spend: set a limit with the provider too.
+
 ## Local-only mode
 
-`--local-only` / `TRIPLE_M_LOCAL_ONLY=1` refuses every model, registry lookups and known network-fetching install commands; no model is used at all. It cannot stop a program you let the agent run from using the network on its own.
+`--local-only` / `TRIPLE_M_LOCAL_ONLY=1` refuses every cloud model, registry lookups and known network-fetching install commands. A model on this computer (`TRIPLE_M_PROVIDER=local`) still works: only `127.0.0.1` can be used, any proxy is bypassed, and Ollama's cloud models are refused by name. It cannot stop a program you let the agent run from using the network on its own.
 - **Installs from a hostile source.** The agent may install packages, but a command that installs from a web address, a git repository or a changed index or registry (for example `pip install --index-url http://...` or `npm install https://...`) is refused. Installing code always runs someone's code on your computer, so the agent only uses the normal registries and exact package names.
 
 ## Maintainer checklist
