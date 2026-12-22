@@ -1,8 +1,16 @@
 name: rust
 
+# Once for each change: a branch is tested through its pull request. Testing the same change twice
+# needs two Macs, and GitHub has few of them.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer change to the same pull request replaces the older one. Every change to main is tested.
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 # Read-only token: this workflow can't change the repo.
 permissions:
