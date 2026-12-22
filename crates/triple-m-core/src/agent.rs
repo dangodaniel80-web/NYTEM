@@ -47,8 +47,8 @@ pub const DEFAULT_CHANGE_STEPS: usize = 25;
 pub const AGENT_BUDGET_CAP_BYTES: usize = 24_000;
 /// The steps a run with changes gets on a model that can read a lot, such as for a big project.
 pub const ROOMY_CHANGE_STEPS: usize = 40;
-/// The most bytes in one agent request to a model that can read a lot: about 25,000 tokens.
-pub const ROOMY_BUDGET_BYTES: usize = 80_000;
+/// The most bytes in one agent request to a model that can read a lot: about 40,000 tokens.
+pub const ROOMY_BUDGET_BYTES: usize = 160_000;
 /// The most bytes of one tool result kept in the history.
 pub const OBSERVATION_LIMIT_BYTES: usize = 4_000;
 /// The most bytes of earlier conversation sent with a request.
@@ -320,8 +320,9 @@ pub fn parse_action(reply: &str) -> Result<Action, String> {
     if end < start {
         return Err("no JSON object found".to_string());
     }
-    let value: Value =
+    let mut value: Value =
         serde_json::from_str(&reply[start..=end]).map_err(|e| format!("not valid JSON: {e}"))?;
+    lift_fields(&mut value);
     let action = value
         .get("action")
         .and_then(Value::as_str)
@@ -358,6 +359,41 @@ pub fn parse_action(reply: &str) -> Result<Action, String> {
         reason: text("reason"),
         args: value,
     })
+}
+
+/// Some models put a tool's fields one level down, or call the path by another name. Both are
+/// brought to the form the tools read. A field that is already there is never replaced.
+fn lift_fields(value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    for holder in ["input", "args", "arguments", "parameters", "params"] {
+        if !fields.get(holder).is_some_and(Value::is_object) {
+            continue;
+        }
+        if let Some(Value::Object(inner)) = fields.remove(holder) {
+            for (name, inner_value) in inner {
+                // What to do and why is only ever read from the outside.
+                if name != "action" && name != "reason" {
+                    fields.entry(name).or_insert(inner_value);
+                }
+            }
+        }
+    }
+    let named = |f: &serde_json::Map<String, Value>, name: &str| {
+        f.get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty())
+    };
+    if !named(fields, "path") {
+        for other in ["file", "file_path", "filepath", "filename", "file_name"] {
+            if named(fields, other) {
+                let found = fields[other].clone();
+                fields.insert("path".to_string(), found);
+                break;
+            }
+        }
+    }
 }
 
 /// The files changed since the last commit, as sections of the diff. Credentials are removed
@@ -508,10 +544,44 @@ fn full_entry(step: &StepLog) -> String {
 }
 
 fn short_entry(step: &StepLog) -> String {
+    // Which lines of a file were shown, so the same part is not read again without a reason.
+    let part = step
+        .observation
+        .lines()
+        .last()
+        .filter(|_| step.tool == "read_file" && !step.failed)
+        .and_then(|l| l.strip_prefix("[showing "))
+        .and_then(|l| l.split(". ").next())
+        .map(|lines| format!("showed {lines}; "))
+        .unwrap_or_default();
     format!(
-        "[{}] {} {} (result left out to save space)\n",
+        "[{}] {} {} ({part}result left out to save space)\n",
         step.number, step.tool, step.input
     )
+}
+
+/// How the answer to a repeated read begins.
+const SEEN_BEFORE: &str = "You read exactly this in step ";
+/// After this many repeated reads in a row the model is stuck: the strong one takes over.
+const STUCK_READS: usize = 2;
+const STUCK_LINE: &str = "You keep reading what you already have. Your next action must not be \
+read_file. Make the edit now with the text shown above, search for a name, run a command, or finish. \
+Reply with one JSON object.";
+
+/// The step that already gave this result, if the model still has it in front of it in full.
+fn still_shown(steps: &[StepLog], result: &str, budget: usize) -> Option<usize> {
+    let mut size = 0;
+    for step in steps.iter().rev() {
+        size += full_entry(step).len();
+        // Half leaves room for the goal and the plan, and for the steps that follow.
+        if size > budget / 2 {
+            return None;
+        }
+        if step.tool == "read_file" && !step.failed && step.observation == result {
+            return Some(step.number);
+        }
+    }
+    None
 }
 
 /// The user message for one request: the goal, the history, and the closing line. The newest
@@ -541,7 +611,12 @@ pub fn build_user_with(
     let mut remaining = budget.saturating_sub(fixed);
     let mut parts: Vec<String> = Vec::new();
     let mut left_out = false;
+    let repeated = |s: &StepLog| s.observation.starts_with(SEEN_BEFORE);
     for (i, step) in steps.iter().enumerate().rev() {
+        // Of a row of repeated reads only the last is shown: a model copies what it sees often.
+        if repeated(step) && steps.get(i + 1).is_some_and(repeated) {
+            continue;
+        }
         let full = full_entry(step);
         let part = if full.len() <= remaining {
             full
@@ -640,8 +715,8 @@ fn room(client: &dyn ModelClient) -> Room {
     if is_roomy(client) {
         Room {
             budget: ROOMY_BUDGET_BYTES,
-            result: 14_000,
-            read: 12_000,
+            result: 18_000,
+            read: 16_000,
             list: 400,
             search: 100,
             plan: 5_000,
@@ -667,6 +742,8 @@ pub fn default_change_steps(client: &dyn ModelClient) -> usize {
     }
 }
 
+/// The step at which a run that has edited nothing yet gets a plan, on a model that can read a lot.
+const EARLY_PLAN_STEP: usize = 10;
 /// How many plans one run may ask for: the first, and new ones after a failed check.
 const MAX_PLANS: usize = 3;
 /// The longest plan that is kept for a model with a small allowance.
@@ -814,6 +891,12 @@ fn run_look_tool(
                 .and_then(Value::as_str)
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or(input);
+            if path.trim().is_empty() {
+                let sent: String = args.to_string().chars().take(200).collect();
+                return Err(format!(
+                    "a path is needed, such as {{\"action\":\"read_file\",\"input\":\"src/main.rs\",\"start\":1}}. You sent: {sent}"
+                ));
+            }
             read_file_up_to(root, path, start, room.read)
         }
     }
@@ -957,6 +1040,9 @@ pub fn run_agent_with(
 
     let git = is_git_project(root);
     let mut last_failed: Option<Value> = None;
+    let mut last_read: Option<String> = None;
+    // Repeated reads in a row.
+    let mut stuck = 0;
     let mut failures = 0;
     for number in 1..=max_steps {
         if config.cancelled() {
@@ -976,7 +1062,9 @@ pub fn run_agent_with(
         let room = room(client);
         let budget = room.budget;
         let left = max_steps + 1 - number;
-        let next_line = if changes_allowed && !steps.is_empty() && left <= LAST_STEPS {
+        let next_line = if stuck >= STUCK_READS {
+            STUCK_LINE.to_string()
+        } else if changes_allowed && !steps.is_empty() && left <= LAST_STEPS {
             steps_left_line(left, state.edits > 0)
         } else {
             NEXT_LINE.to_string()
@@ -1078,8 +1166,10 @@ object; reply with only the JSON object as plain text";
                 // The same when a check failed and nothing was edited: some models then say that
                 // they fixed it.
                 let untouched = state.check_failed && state.edits == 0;
+                // A long search that ends without an edit is often a model that gave up too early.
+                let only_looked = plans > 0 && state.edits == 0 && config.continues.is_none();
                 if changes_allowed
-                    && (state.unverified || untouched)
+                    && (state.unverified || untouched || only_looked)
                     && !state.verify_asked
                     && number < max_steps
                 {
@@ -1089,6 +1179,10 @@ object; reply with only the JSON object as plain text";
                         "the last check you ran failed, and no file was edited in this run. If the \
 goal is to fix it, edit the files now and run the check again. If the goal was only to look, finish \
 and do not say that anything was fixed"
+                    } else if only_looked && !state.unverified {
+                        client.escalate();
+                        "no file was edited in this run. If the goal asks for a change, make it now, \
+following the plan. If the goal was only to look or to answer, finish again"
                     } else {
                         "you changed files but no command that checks them has finished \
 successfully since (looking at files, git and installs do not count). Run \
@@ -1129,11 +1223,22 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
             }
             Ok(Action::Tool {
                 name,
-                input,
+                mut input,
                 reason,
                 args,
             }) => {
                 bad_streak = 0;
+                if name == "read_file" {
+                    match args.get("path").and_then(Value::as_str) {
+                        Some(path) if !path.trim().is_empty() => last_read = Some(path.to_string()),
+                        _ if !input.is_empty() => last_read = Some(input.clone()),
+                        // Only a line number: the next part of the file it was reading.
+                        _ if args.get("start").is_some() => {
+                            input = last_read.clone().unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                }
                 let mut call = args.clone();
                 if let Some(fields) = call.as_object_mut() {
                     fields.remove("reason");
@@ -1142,10 +1247,15 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                 // decides what to change. It is asked when enough is known to edit, and again when
                 // the edits did not pass the check.
                 let edit = is_change_tool(&name) && name != "run_command";
-                if let (true, true, Some(model)) =
-                    (changes_allowed && edit, plan_due, client.planner())
-                {
-                    plan_due = false;
+                // On a big job it is asked as well when many steps went by without an edit, so
+                // that it can say where to look.
+                let lost = is_roomy(client)
+                    && (stuck == STUCK_READS || (number == EARLY_PLAN_STEP && state.edits == 0));
+                if let (true, true, Some(model)) = (
+                    changes_allowed && (edit || lost),
+                    (plan_due || stuck == STUCK_READS) && plans < MAX_PLANS,
+                    client.planner(),
+                ) {
                     plans += 1;
                     on_event(&AgentEvent::Planning {
                         model: crate::secrets::strip_controls(model),
@@ -1153,21 +1263,22 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                     calls += 1;
                     let request = ChatRequest {
                         system: PLAN_SYSTEM.to_string(),
-                        user: build_user_with(&goal_text, &context, &steps, budget, PLAN_LINE),
+                        user: build_user_with(&goal_only, &context, &steps, budget, PLAN_LINE),
                     };
                     match client.plan(&request) {
                         Ok(plan) => {
+                            // A plan made on the way does not replace the one before the first edit.
+                            plan_due = !edit && state.edits == 0;
+                            stuck = 0;
                             let (clean, n) = redact(plan.trim());
                             removed += n;
                             let (plan, _) = cap(&clean, room.plan);
-                            goal_text = goal_only.clone();
-                            goal_text.push_str(
-                                "\n\nPlan from a stronger model. Follow it, unless a file shows that it is wrong:\n",
+                            goal_text = format!(
+                                "{goal_only}\n\nPlan from a stronger model. Follow it, unless a file shows that it is wrong:\n{plan}"
                             );
-                            goal_text.push_str(&plan);
                             continue;
                         }
-                        // The plan is a help, not a must.
+                        // The plan is a help, not a must. It is asked for again at the next edit.
                         Err(e) => tracing::warn!("no plan: {e}"),
                     }
                 }
@@ -1234,6 +1345,20 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                 let (mut kept, cut) = cap(&clean, room.result);
                 if cut {
                     kept.push_str("\n[cut to the size limit]");
+                }
+                let mut repeat = false;
+                if name == "read_file" && !failed && is_roomy(client) {
+                    if let Some(seen) = still_shown(&steps, &kept, budget) {
+                        repeat = true;
+                        kept = format!(
+                            "{SEEN_BEFORE}{seen}, it has not changed, and it is \
+still shown above. Do not read it again. Read another part with \"start\", search for a name, or make the edit."
+                        );
+                    }
+                }
+                stuck = if repeat { stuck + 1 } else { 0 };
+                if stuck == STUCK_READS {
+                    client.escalate();
                 }
                 on_event(&AgentEvent::Observed {
                     number,
@@ -2393,6 +2518,7 @@ mod tests {
             "fix it",
             two,
             &AgentConfig {
+                max_steps: MAX_CHANGE_STEPS,
                 retry_wait: Duration::ZERO,
                 ..AgentConfig::default()
             },
@@ -2472,6 +2598,138 @@ mod tests {
         assert!(!sent[2].contains("Steps left"));
         assert!(sent[3].contains("Steps left: 8. No file was edited yet."));
         assert!(sent[LAST_STEPS + 2].contains("Steps left: 1. Keep one to run the check."));
+    }
+
+    #[test]
+    fn a_path_is_found_in_every_usual_form_and_only_a_line_number_means_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let client = Script::new(&[
+            r#"{"action":"read_file","start":2}"#,
+            r#"{"action":"read_file","input":{"path":"a.txt","start":2}}"#,
+            r#"{"action":"read_file","arguments":{"file_path":"a.txt","action":"delete_file"}}"#,
+            r#"{"action":"read_file","file":"a.txt"}"#,
+            r#"{"action":"read_file","input":"","start":2}"#,
+            FINISH,
+        ]);
+        let mut yes = |_: &Mutation| true;
+        let events = &mut quiet_events;
+        let out = run_agent_with(dir.path(), "go", &client, &fast(), events, Some(&mut yes));
+        let seen: Vec<&str> = out.steps.iter().map(|s| s.observation.as_str()).collect();
+        assert!(seen[0].contains("a path is needed") && seen[0].contains("You sent"));
+        assert_eq!(seen[1..], ["two\n", "one\ntwo\n", "one\ntwo\n", "two\n"]);
+        assert!(dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_long_search_gets_a_plan_early_and_again_before_the_edit() {
+        for (limit, wanted) in [(ROOMY_INPUT_BYTES, 2), (ROOMY_INPUT_BYTES - 1, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            let mut replies = vec![r#"{"action":"list_files"}"#; EARLY_PLAN_STEP + 1];
+            replies.extend([EDIT, EDIT, FINISH, FINISH]);
+            let mut two = Two {
+                steps: Script::new(&replies),
+                plan: Script::new(&["Look in a.txt.", "Change it."]),
+            };
+            two.steps.limit = limit;
+            assert_eq!(run_two(&two, dir.path()).1, wanted, "with {limit} bytes");
+        }
+    }
+
+    #[test]
+    fn the_same_part_of_a_file_is_not_sent_twice_while_it_is_still_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for (limit, told) in [(ROOMY_INPUT_BYTES, true), (ROOMY_INPUT_BYTES - 1, false)] {
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            let mut client = Script::new(&[LOOK, LOOK, EDIT, LOOK, FINISH, FINISH]);
+            client.limit = limit;
+            let mut yes = |_: &Mutation| true;
+            let events = &mut quiet_events;
+            let out = run_agent_with(dir.path(), "go", &client, &fast(), events, Some(&mut yes));
+            let seen: Vec<&str> = out.steps.iter().map(|s| s.observation.as_str()).collect();
+            assert_eq!(seen[1].contains("in step 1"), told, "{}", seen[1]);
+            // The file changed, so it is shown again.
+            assert_eq!(seen[3], "two\n");
+        }
+        let long = StepLog {
+            number: 1,
+            tool: "read_file".into(),
+            input: "a.txt".into(),
+            reason: String::new(),
+            observation: "x".repeat(600),
+            failed: false,
+        };
+        let result = long.observation.clone();
+        assert_eq!(
+            still_shown(std::slice::from_ref(&long), &result, 2_000),
+            Some(1)
+        );
+        assert_eq!(still_shown(&[long], &result, 1_000), None);
+    }
+
+    #[test]
+    fn a_model_that_reads_the_same_again_and_again_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        // Alone: it is told, and the repeats are left out of what it sees.
+        let mut client = Script::new(&[LOOK, LOOK, LOOK, LOOK, EDIT, FINISH, FINISH]);
+        client.limit = ROOMY_INPUT_BYTES;
+        let mut yes = |_: &Mutation| true;
+        let events = &mut quiet_events;
+        run_agent_with(dir.path(), "go", &client, &fast(), events, Some(&mut yes));
+        {
+            let sent = client.sent.lock().unwrap();
+            assert!(!sent[2].contains(STUCK_LINE) && sent[3].ends_with(STUCK_LINE));
+            assert_eq!(sent[4].matches(SEEN_BEFORE).count(), 1);
+            assert!(!sent[5].contains(STUCK_LINE));
+        }
+        // With a strong model: that one makes a plan as well.
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let mut two = Two {
+            steps: Script::new(&[LOOK, LOOK, LOOK, LOOK, EDIT, EDIT, FINISH, FINISH]),
+            plan: Script::new(&["Change one to two.", "Go."]),
+        };
+        two.steps.limit = ROOMY_INPUT_BYTES;
+        let (out, plans) = run_two(&two, dir.path());
+        assert!(out.finished && plans >= 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn giving_up_after_a_long_search_is_sent_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let mut replies = vec![LOOK; EARLY_PLAN_STEP];
+        replies.extend([FINISH, FINISH]);
+        let mut two = Two {
+            steps: Script::new(&replies),
+            plan: Script::new(&["Change one to two in a.txt."]),
+        };
+        two.steps.limit = ROOMY_INPUT_BYTES;
+        let (out, _) = run_two(&two, dir.path());
+        assert!(out.finished);
+        let told = out.steps.last().unwrap();
+        assert!(told.observation.contains("no file was edited in this run"));
+    }
+
+    #[test]
+    fn a_step_left_out_still_says_which_lines_it_showed() {
+        let step = |tool: &str, last: &str| StepLog {
+            number: 3,
+            tool: tool.into(),
+            input: "a.rs".into(),
+            reason: String::new(),
+            observation: format!("text\n{last}\n"),
+            failed: false,
+        };
+        let last = "[showing lines 241-480. The file has 1086 lines. Use \"start\": 481 for more.]";
+        assert!(short_entry(&step("read_file", last)).contains("(showed lines 241-480; result"));
+        assert!(!short_entry(&step("search", last)).contains("showed"));
     }
 
     #[test]

@@ -602,12 +602,30 @@ pub fn run_proven(
     if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
         tests_changed.push("the project's test command".to_string());
     }
-    let (verdict, summary) = judge(
+    let changed_before_judging = tests_changed.clone();
+    let (mut verdict, mut summary) = judge(
         check.is_some(),
         before.as_ref(),
         after.as_ref(),
         &mut tests_changed,
     );
+    // Some projects have tests that fail now and then. Work is only taken back when the check says
+    // the same thing twice.
+    let failed_once = after.as_ref().is_some_and(|m| m.state == State::Failed);
+    if verdict == Verdict::Broke && check.is_some() && failed_once && !stopped {
+        let second = again(cancel);
+        let mut found = changed_before_judging;
+        let (kind, said) = judge(true, before.as_ref(), Some(&second), &mut found);
+        stopped = config.cancelled();
+        if !stopped && kind != Verdict::Broke {
+            verdict = kind;
+            summary = format!(
+                "{said} The check gave two different answers in a row, so some tests here fail now and then."
+            );
+            after = Some(second);
+            tests_changed = found;
+        }
+    }
     let names = |new: bool| {
         changes
             .iter()
@@ -1073,6 +1091,35 @@ mod tests {
         );
         assert!(!d.path().join("made.txt").exists());
         assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn work_is_not_taken_back_for_a_check_that_fails_only_now_and_then() {
+        // Passes, then fails two times (the first only brings the second try), then passes.
+        const SHAKY: &str = "fn main() { let n = std::fs::read(\"target/runs\").unwrap_or_default().len(); std::fs::write(\"target/runs\", vec![0; n + 1]).unwrap(); std::process::exit(i32::from(n == 1 || n == 2)); }";
+        let d = project(GOOD);
+        fs::create_dir_all(d.path().join("target")).unwrap();
+        fs::write(d.path().join("shaky.rs"), SHAKY).unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["shaky.rs", "-o", "shaky.bin"])
+            .current_dir(d.path())
+            .status();
+        assert!(built.unwrap().success());
+        fs::write(
+            d.path().join(CHECKS_FILE),
+            "[[check]]\nname = \"shaky\"\ncommand = [\"./shaky.bin\"]\n",
+        )
+        .unwrap();
+        let r = run(&d, &[write("src.rs", "pub fn b() {}\n")], true).unwrap();
+        assert_eq!(r.verdict, Verdict::StillWorking, "{}", r.render());
+        assert!(
+            !r.put_back && r.summary.contains("two different answers"),
+            "{}",
+            r.render()
+        );
+        assert!(fs::read_to_string(d.path().join("src.rs"))
+            .unwrap()
+            .contains("fn b"));
     }
 
     #[test]
