@@ -24,7 +24,11 @@ You do **not** need Rust, Python, Node or anything else to run triple-m. Your ow
 
 1. Unzip the download.
 2. Double-click `install.cmd` in the unzipped folder, or run it from Command Prompt. It copies `triple-m.exe` to your user folder and adds it to *your* PATH. It needs no admin rights.
-3. Open a **new** Command Prompt and run:
+3. Double-click the **Triple M** icon on your desktop. It opens in your browser and asks for your free Groq key once. That is all.
+
+To use the terminal instead:
+
+Open a **new** Command Prompt and run:
 
 ```bash
 triple-m setup
@@ -36,11 +40,18 @@ triple-m doctor
 ```bash
 tar xzf triple-m-*.tar.gz
 sh triple-m/install.sh
+```
+
+Then open **Triple M** from its icon: in the Applications folder of your home folder on a Mac, or in your applications menu on Linux. It opens in your browser and asks for your free Groq key once.
+
+To use the terminal instead:
+
+```bash
 triple-m setup
 triple-m doctor
 ```
 
-The installer copies one file to `~/.local/bin` and tells you if that folder is not on your PATH yet.
+The installer copies the program to `~/.local/bin`, adds the icon (set `TRIPLE_M_NO_ICON=1` to leave it out) and tells you if that folder is not on your PATH yet.
 
 **What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
 
@@ -114,6 +125,8 @@ Most AI coding tools change your files and then tell you it worked. triple-m doe
 A check proves only what it tests. Putting files back does not undo things a program did outside your project. In read-only mode nothing changes, so there is no receipt.
 
 ## Use it in your browser
+
+Open **Triple M** from its icon, or run:
 
 ```bash
 triple-m window

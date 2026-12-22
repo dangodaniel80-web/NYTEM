@@ -82,10 +82,10 @@ jobs:
           mkdir -p stage/triple-m
           if [ -f target/release/triple-m.exe ]; then
             cp target/release/triple-m.exe stage/triple-m/
-            cp install/install.ps1 install/install.cmd stage/triple-m/
+            cp install/install.ps1 install/install.cmd install/triple-m.ico stage/triple-m/
           else
             cp target/release/triple-m stage/triple-m/
-            cp install/install.sh stage/triple-m/
+            cp install/install.sh install/triple-m.png install/triple-m.icns stage/triple-m/
             chmod +x stage/triple-m/install.sh stage/triple-m/triple-m
           fi
           cp README.md LICENSE stage/triple-m/ 2>/dev/null || cp README.md stage/triple-m/

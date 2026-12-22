@@ -52,18 +52,55 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p pkg && cp target/debug/triple-m install/install.sh pkg/
+          mkdir -p pkg && cp target/debug/triple-m install/install.sh install/triple-m.png install/triple-m.icns pkg/
           export TRIPLE_M_INSTALL_DIR="$RUNNER_TEMP/tm-bin"
           sh pkg/install.sh
           "$TRIPLE_M_INSTALL_DIR/triple-m" --version
+
+      # Opens the icon the way a double-click does, and checks that the window goes on running
+      # after the small script that started it has ended.
+      - name: Test the icon (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          plutil -lint "$HOME/Applications/Triple M.app/Contents/Info.plist"
+          open "$HOME/Applications/Triple M.app"
+          sleep 15
+          pgrep -fl 'triple-m window'
+          ! pgrep -f 'open-window'
+          pkill -f 'triple-m window'
+
+      - name: Test the icon (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import configparser, os, shlex, subprocess, time
+          entry = configparser.ConfigParser(interpolation=None)
+          entry.read(os.path.expanduser("~/.local/share/applications/triple-m.desktop"))
+          program = subprocess.Popen(shlex.split(entry["Desktop Entry"]["Exec"]))
+          time.sleep(3)
+          assert program.poll() is None, "the window stopped"
+          program.kill()
+          PY
 
       - name: Test the installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force pkg | Out-Null
-          Copy-Item target/debug/triple-m.exe, install/install.ps1 pkg/
+          Copy-Item target/debug/triple-m.exe, install/install.ps1, install/triple-m.ico pkg/
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tm-local'
           ./pkg/install.ps1 -NoPath
           & (Join-Path $env:LOCALAPPDATA 'triple-m\bin\triple-m.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($place in 'Desktop', 'Programs') {
+            $icon = Join-Path ([Environment]::GetFolderPath($place)) 'Triple M.lnk'
+            if (-not (Test-Path $icon)) { Write-Error "no icon: $icon"; exit 1 }
+          }
+          # Open it the way a double-click does.
+          Start-Process $icon
+          Start-Sleep 8
+          $running = Get-Process triple-m -ErrorAction SilentlyContinue
+          if (-not $running) { Write-Error 'the icon did not start Triple M'; exit 1 }
+          $running | Stop-Process

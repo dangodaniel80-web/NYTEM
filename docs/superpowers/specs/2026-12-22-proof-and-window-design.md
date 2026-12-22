@@ -54,5 +54,5 @@ Not covered: a program already running as you can do anything you can. Browser e
 access to all pages can read this one too.
 
 ### Not in this version
-A shortcut to double-click (it is still started with one command), a signed desktop app, and more
-than one project at a time.
+A signed desktop app, an installer to double-click on a Mac, and more than one project at a time.
+The installers add an icon that starts the window without a terminal.
