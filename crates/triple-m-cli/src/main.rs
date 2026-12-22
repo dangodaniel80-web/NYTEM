@@ -1020,6 +1020,7 @@ mod tests {
         for name in [
             "QWEN_API_KEY",
             "QWEN_MODEL",
+            "QWEN_FAST_MODEL",
             "NVIDIA_API_KEY",
             "NVIDIA_FAST_MODEL",
             "TRIPLE_M_LOCAL_PORT",

@@ -125,7 +125,7 @@ triple-m starts with a free cloud model, and nothing costs money unless you turn
 |---|---|---|---|
 | `groq` | Groq (or Gemini) | Free | Groq or Google |
 | `local` | `qwen4:35b-a3b` with [Ollama](https://ollama.com) | Free | Stays on your computer |
-| `qwen` | `qwen4-max` | **Paid** | Alibaba Cloud |
+| `qwen` | Qwen4 Max plans, Qwen4 35B does the steps | **Paid** | Alibaba Cloud |
 | `nvidia` | Nemotron 3 Ultra plans, Nemotron 3.5 Lightning does the steps | Free trial, for testing only | NVIDIA, which may use it to improve its products |
 
 - The paid, trial and local models are used only when you choose them, and a project cannot switch one on.

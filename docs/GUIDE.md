@@ -59,12 +59,24 @@ In the default and `--ask` modes it gets these extra tools: `write_file`, `repla
 The [README](../README.md#models) lists the models. These settings go in your own settings file: `%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` elsewhere.
 
 - **Paid, trial and local models are used only when you choose them.** `auto` never picks one, not even as a backup, and a project's `.env` cannot switch one on.
-- **Qwen on Alibaba Cloud.** Use a key from the Singapore region of Model Studio. One job can make up to 25 calls, and thinking is billed too. New accounts may get a free amount: turn on "Free Quota Only" there if you do not want to be billed after it. `QWEN_MODEL=qwen4-35b-a3b` is a much cheaper model on the same key.
+- **Qwen on Alibaba Cloud.** Use a key from the Singapore region of Model Studio. One job can make up to 25 calls, and thinking is billed too. New accounts may get a free amount: turn on "Free Quota Only" there if you do not want to be billed after it. Alibaba's new models cost less than the old ones:
+
+  | Name | Good for | Price per million tokens, in and out |
+  |---|---|---|
+  | `qwen4-max` | Planning and hard problems (the default planner) | $1.50 and $4.50 |
+  | `qwen4-35b-a3b` | The many small steps (the default quick model) | $0.06 and $0.36 |
+  | `qwen3.8-max` | Heavy coding and maths | $2.00 and $6.00 |
+  | `qwen3.8-27b` | Better on your own computer than here | $0.50 and $3.00 |
+
+  Prices are from Alibaba's list for Singapore on 22 December 2026. They can change.
+  - `qwen4-35b-a3b` looks around, searches and edits. `qwen4-max` writes the plan just before the first edit, does the reviews, and takes over if the quick one gives two unusable replies in a row.
+  - Another planner: `QWEN_MODEL`. Another quick model: `QWEN_FAST_MODEL`. One model for everything: `QWEN_FAST_MODEL=off`. The cheapest: `QWEN_MODEL=qwen4-35b-a3b`.
+  - Qwen3-Coder-480B is not on that list, so it is not offered here.
 - **A daily limit for the paid model.** Triple M counts the tokens that Qwen on Alibaba Cloud uses and stops at 1,000,000 a day. Change it with `TRIPLE_M_DAILY_TOKENS` in your own settings file; `0` stops all use. `/status` shows today's count. A token is about four letters. This is a count of tokens, not of money, and a request that failed halfway may be billed without being counted, so set a limit at Alibaba Cloud too. The day changes at midnight UTC.
 - **NVIDIA uses two models.** A quick one, `nvidia/nemotron-3.5-lightning-30b-a3b`, looks around, searches and edits. Just before the first edit a big one, `nvidia/nemotron-3-ultra-550b-a55b`, reads what was found and writes the plan. The big one also does the reviews, and takes over if the quick one gives two unusable replies in a row. A job that edits nothing needs no plan.
   - Another planner: `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. Another quick model: `NVIDIA_FAST_MODEL`. One model for everything: `NVIDIA_FAST_MODEL=off`.
   - It is a free trial for testing, with a limit of about 40 requests a minute. NVIDIA records what is sent, so do not use it with private code.
-- **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `TRIPLE_M_LOCAL_MODEL` picks a smaller one, and `TRIPLE_M_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
+- **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `TRIPLE_M_LOCAL_MODEL=qwen3.8:27b` is a smaller download (about 18 GB) for one graphics card. `TRIPLE_M_LOCAL_MODEL` takes any other name too, and `TRIPLE_M_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
 - **Not tested yet with the real services:** the Qwen, NVIDIA and local models were tested against stand-ins only.
 
 The free cloud models:

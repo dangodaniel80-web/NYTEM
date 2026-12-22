@@ -40,6 +40,9 @@ pub struct Quick {
     /// Names another quick model, or `off` to let the big one do everything.
     pub setting: &'static str,
     pub default_model: &'static str,
+    /// Where the service looks for `enable_thinking`: among the template's settings, or at the
+    /// top of the request.
+    pub in_template: bool,
 }
 
 /// One service that speaks the common chat format.
@@ -76,7 +79,11 @@ pub const SERVICES: &[Service] = &[
         model_setting: "QWEN_MODEL",
         default_model: "qwen4-max",
         limit_field: "max_completion_tokens",
-        quick: None,
+        quick: Some(Quick {
+            setting: "QWEN_FAST_MODEL",
+            default_model: "qwen4-35b-a3b",
+            in_template: false,
+        }),
         paid: true,
         notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Triple M reads is sent to Alibaba Cloud.",
     },
@@ -92,6 +99,7 @@ pub const SERVICES: &[Service] = &[
         quick: Some(Quick {
             setting: "NVIDIA_FAST_MODEL",
             default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
+            in_template: true,
         }),
         paid: false,
         notice: "Free trial, for testing only. NVIDIA may use what is sent to improve its products, so do not use it with private or work code.",
@@ -391,10 +399,13 @@ impl ServiceClient {
         });
         if step {
             // Steps are short decisions. Less thinking is quicker, and cheaper where it is paid.
-            if self.quick() == Some(model) {
-                body["chat_template_kwargs"] = json!({"enable_thinking": false});
-            } else {
-                body["reasoning_effort"] = json!("low");
+            let quick = self.service.quick.as_ref();
+            match quick.filter(|_| self.quick() == Some(model)) {
+                Some(quick) if quick.in_template => {
+                    body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                }
+                Some(_) => body["enable_thinking"] = json!(false),
+                None => body["reasoning_effort"] = json!("low"),
             }
             body["response_format"] = json!({"type": "json_object"});
         }
@@ -415,11 +426,13 @@ impl ServiceClient {
             {
                 fields.remove("reasoning_effort");
                 fields.remove("chat_template_kwargs");
+                fields.remove("enable_thinking");
             } else if lower.contains("response_format") || lower.contains("json") {
                 fields.remove("response_format");
             } else {
                 fields.remove("reasoning_effort");
                 fields.remove("chat_template_kwargs");
+                fields.remove("enable_thinking");
                 fields.remove("response_format");
             }
             if fields.len() == before {
@@ -616,7 +629,7 @@ mod tests {
     #[test]
     fn a_reply_is_always_limited_and_refused_extras_are_left_out() {
         let c = client("qwen", &[("QWEN_API_KEY", "k")]).unwrap();
-        assert_eq!(c.model_name(), "qwen4-max");
+        assert_eq!(c.model_name(), "qwen4-35b-a3b, planned by qwen4-max");
         let mut seen = Vec::new();
         let reply = c.chat_with(&c.model, &request(), true, Duration::ZERO, |body| {
             seen.push(body.clone());
@@ -758,5 +771,26 @@ mod tests {
         let one = client("nvidia", &[key, ("NVIDIA_FAST_MODEL", "off")]).unwrap();
         assert!(one.planner().is_none() && !one.escalate());
         assert!(client("local", &[]).unwrap().planner().is_none());
+    }
+
+    #[test]
+    fn qwen_plans_with_max_and_works_with_the_cheap_one() {
+        let c = client("qwen", &[("QWEN_API_KEY", "k")]).unwrap();
+        assert_eq!(c.planner(), Some("qwen4-max"));
+        let mut tried = Vec::new();
+        let reply = c.chat_with("qwen4-35b-a3b", &request(), true, Duration::ZERO, |body| {
+            tried.push(body.clone());
+            Ok(match tried.len() {
+                1 => (400, "enable_thinking is not supported".into()),
+                _ => (200, "fine".into()),
+            })
+        });
+        assert_eq!(reply.unwrap(), "fine");
+        assert_eq!(tried[0]["enable_thinking"], false);
+        assert!(tried[0]["reasoning_effort"].is_null());
+        assert!(tried[1]["enable_thinking"].is_null());
+        // The same model twice is one model.
+        let same = [("QWEN_API_KEY", "k"), ("QWEN_MODEL", "qwen4-35b-a3b")];
+        assert!(client("qwen", &same).unwrap().planner().is_none());
     }
 }
