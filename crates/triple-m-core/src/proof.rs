@@ -27,7 +27,7 @@ use crate::review::cap;
 use crate::snapshot::{self, Change};
 
 /// The longest the project's check may run, each time.
-pub const PROOF_TIMEOUT: Duration = Duration::from_secs(300);
+pub const PROOF_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How a project checks itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +71,12 @@ pub fn find_check(root: &Path) -> Option<ProjectCheck> {
         });
     }
     if root.join("Cargo.toml").is_file() {
-        return Some(ProjectCheck::new(&["cargo", "test"], String::new()));
+        // Without this, cargo stops at the first part of a project that fails, and the tests of
+        // the other parts are never run.
+        return Some(ProjectCheck::new(
+            &["cargo", "test", "--no-fail-fast"],
+            String::new(),
+        ));
     }
     if let Some(text) = read("package.json") {
         let script = serde_json::from_str::<serde_json::Value>(&text)
@@ -597,12 +602,30 @@ pub fn run_proven(
     if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
         tests_changed.push("the project's test command".to_string());
     }
-    let (verdict, summary) = judge(
+    let changed_before_judging = tests_changed.clone();
+    let (mut verdict, mut summary) = judge(
         check.is_some(),
         before.as_ref(),
         after.as_ref(),
         &mut tests_changed,
     );
+    // Some projects have tests that fail now and then. Work is only taken back when the check says
+    // the same thing twice.
+    let failed_once = after.as_ref().is_some_and(|m| m.state == State::Failed);
+    if verdict == Verdict::Broke && check.is_some() && failed_once && !stopped {
+        let second = again(cancel);
+        let mut found = changed_before_judging;
+        let (kind, said) = judge(true, before.as_ref(), Some(&second), &mut found);
+        stopped = config.cancelled();
+        if !stopped && kind != Verdict::Broke {
+            verdict = kind;
+            summary = format!(
+                "{said} The check gave two different answers in a row, so some tests here fail now and then."
+            );
+            after = Some(second);
+            tests_changed = found;
+        }
+    }
     let names = |new: bool| {
         changes
             .iter()
@@ -745,6 +768,16 @@ fn toggle_locked(root: &Path, receipt: &mut Receipt, limit: u64) -> Result<Vec<S
     Ok(left)
 }
 
+/// Fewer tests fail, more pass, and no test went missing.
+fn fewer_fail(before: &Measured, after: &Measured) -> bool {
+    match (before.failed, after.failed, before.total(), after.total()) {
+        (Some(was), Some(now), Some(all), Some(all_now)) => {
+            now > 0 && now < was && all_now >= all && after.passed > before.passed
+        }
+        _ => false,
+    }
+}
+
 fn judge(
     has_tests: bool,
     before: Option<&Measured>,
@@ -778,6 +811,23 @@ fn judge(
         (Failed, Failed | TimedOut) if now < was => (
             Verdict::Broke,
             format!("It broke something. {was} tests passed before and {now} after."),
+        ),
+        // In a big project some tests often failed before the job began.
+        (Failed, Failed) if tests_changed.is_empty() && fewer_fail(before, after) => (
+            Verdict::StillFailing,
+            format!(
+                "Partly fixed. {} tests failed before and {} after. The check does not pass yet.",
+                before.failed.unwrap_or(0),
+                after.failed.unwrap_or(0)
+            ),
+        ),
+        (Failed, Failed) if after.failed == before.failed && now > was => (
+            Verdict::StillFailing,
+            format!(
+                "As many tests fail as before the job ({}), and {} more now pass. The check does not pass yet.",
+                before.failed.unwrap_or(0),
+                now - was
+            ),
         ),
         (_, Failed | TimedOut) => said(
             Verdict::StillFailing,
@@ -1052,6 +1102,35 @@ mod tests {
     }
 
     #[test]
+    fn work_is_not_taken_back_for_a_check_that_fails_only_now_and_then() {
+        // Passes, then fails two times (the first only brings the second try), then passes.
+        const SHAKY: &str = "fn main() { let n = std::fs::read(\"target/runs\").unwrap_or_default().len(); std::fs::write(\"target/runs\", vec![0; n + 1]).unwrap(); std::process::exit(i32::from(n == 1 || n == 2)); }";
+        let d = project(GOOD);
+        fs::create_dir_all(d.path().join("target")).unwrap();
+        fs::write(d.path().join("shaky.rs"), SHAKY).unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["shaky.rs", "-o", "shaky.bin"])
+            .current_dir(d.path())
+            .status();
+        assert!(built.unwrap().success());
+        fs::write(
+            d.path().join(CHECKS_FILE),
+            "[[check]]\nname = \"shaky\"\ncommand = [\"./shaky.bin\"]\n",
+        )
+        .unwrap();
+        let r = run(&d, &[write("src.rs", "pub fn b() {}\n")], true).unwrap();
+        assert_eq!(r.verdict, Verdict::StillWorking, "{}", r.render());
+        assert!(
+            !r.put_back && r.summary.contains("two different answers"),
+            "{}",
+            r.render()
+        );
+        assert!(fs::read_to_string(d.path().join("src.rs"))
+            .unwrap()
+            .contains("fn b"));
+    }
+
+    #[test]
     fn a_folder_that_became_a_file_is_put_back() {
         let d = project(GOOD);
         fs::create_dir(d.path().join("a")).unwrap();
@@ -1186,6 +1265,27 @@ mod tests {
             Verdict::StillFailing
         );
         assert_eq!(verdict(m(Passed, 3, 0), m(TimedOut, 0, 0)), Verdict::Broke);
+        // Some tests failed before the job began and still do.
+        let text = |a: Measured, changed: &[String]| {
+            judge(
+                true,
+                Some(&m(Failed, 9, 4)),
+                Some(&a),
+                &mut changed.to_vec(),
+            )
+        };
+        let (kind, said) = text(m(Failed, 10, 3), &[]);
+        assert_eq!(kind, Verdict::StillFailing);
+        assert!(said.starts_with("Partly fixed. 4 tests failed before and 3 after."));
+        let (kind, said) = text(m(Failed, 10, 4), &[]);
+        assert_eq!(kind, Verdict::StillFailing);
+        assert!(said.starts_with("As many tests fail as before the job (4), and 1 more"));
+        for (after, changed) in [
+            (m(Failed, 9, 3), vec![]),
+            (m(Failed, 10, 3), vec!["a test".to_string()]),
+        ] {
+            assert!(text(after, &changed).1.starts_with("Still failing."));
+        }
         assert_eq!(
             verdict(m(NoTests, 0, 0), m(NoTests, 0, 0)),
             Verdict::NotProven
@@ -1260,7 +1360,10 @@ mod tests {
             }
             find_check(d.path()).map(|c| c.label())
         };
-        assert_eq!(label(&[("Cargo.toml", "")]).unwrap(), "cargo test");
+        assert_eq!(
+            label(&[("Cargo.toml", "")]).unwrap(),
+            "cargo test --no-fail-fast"
+        );
         assert_eq!(label(&[("go.mod", "")]).unwrap(), "go test ./...");
         assert!(label(&[("test_a.py", "")])
             .unwrap()

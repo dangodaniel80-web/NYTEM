@@ -24,7 +24,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt", "net", "time", "sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-triple-m-core = { version = "0.3.0", path = "../triple-m-core" }
+triple-m-core = { version = "0.3.1", path = "../triple-m-core" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

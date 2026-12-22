@@ -300,7 +300,10 @@ impl ServiceClient {
             };
             base = format!("http://127.0.0.1:{port}/v1");
         }
-        let quick = service.quick.as_ref().and_then(|quick| {
+        // The highest power level lets the big model do every step, for hard jobs.
+        let alone = get("TRIPLE_M_POWER")
+            .is_some_and(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "high" | "strong"));
+        let quick = service.quick.as_ref().filter(|_| !alone).and_then(|quick| {
             let name = get(quick.setting).map(|m| m.trim().to_string());
             let name = name.unwrap_or_else(|| quick.default_model.to_string());
             (!name.eq_ignore_ascii_case("off") && name != model).then_some(name)
@@ -657,6 +660,19 @@ mod tests {
             _ => get(name),
         };
         assert!(ServiceClient::from_settings(service("qwen").unwrap(), &bad).is_err());
+    }
+
+    #[test]
+    fn high_power_lets_the_big_model_do_every_step() {
+        for (power, name) in [
+            ("high", "deepseek-v4-pro"),
+            ("balanced", "deepseek-flash, planned by deepseek-v4-pro"),
+        ] {
+            let settings = [("DEEPSEEK_API_KEY", "k"), ("TRIPLE_M_POWER", power)];
+            let c = client("deepseek", &settings).unwrap();
+            assert_eq!(c.model_name(), name);
+            assert_eq!(c.planner().is_none(), power == "high");
+        }
     }
 
     #[test]

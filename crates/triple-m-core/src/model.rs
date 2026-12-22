@@ -158,6 +158,22 @@ impl ModelClient for GroqClient {
     }
 }
 
+/// The connection was cut in the middle. A long wait that ran out is not that, and is not sent again.
+fn is_dropped_connection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "peer disconnected",
+        "unexpected end of file",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+/// Tries once more after a dropped connection.
 /// Retries passing HTTP 502 (gateway fault), 503 (overload) and 504 (too slow) replies briefly.
 pub(crate) fn send_with_busy_retry(
     payload: &Value,
@@ -165,7 +181,13 @@ pub(crate) fn send_with_busy_retry(
     send: &mut impl FnMut(&Value) -> Result<(u16, String), CoreError>,
 ) -> Result<(u16, String), CoreError> {
     for attempt in 0..=2 {
-        let (status, text) = send(payload)?;
+        let (status, text) = match send(payload) {
+            Err(e) if attempt == 0 && is_dropped_connection(&e.to_string()) => {
+                std::thread::sleep(retry_delay);
+                continue;
+            }
+            other => other?,
+        };
         if matches!(status, 502..=504) && attempt < 2 {
             if !retry_delay.is_zero() {
                 std::thread::sleep(retry_delay);
@@ -1586,6 +1608,25 @@ mod tests {
         ] {
             assert_eq!(planner(&[chosen]), None, "{chosen:?}");
             assert_eq!(planner(&[("TRIPLE_M_PROVIDER", "groq"), chosen]), None);
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_is_tried_once_more_and_a_timeout_is_not() {
+        for (message, wanted) in [
+            ("io: Connection reset by peer (os error 104)", 2),
+            ("timeout: global", 1),
+        ] {
+            let mut sent = 0;
+            let result = send_with_busy_retry(&json!({}), std::time::Duration::ZERO, &mut |_| {
+                sent += 1;
+                Err(CoreError::Model {
+                    provider: "x".into(),
+                    message: message.into(),
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(sent, wanted, "{message}");
         }
     }
 }
