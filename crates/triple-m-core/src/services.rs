@@ -4,6 +4,7 @@
 //! your code by surprise. A project's `.env` cannot choose them either; the CLI sees to that.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -33,6 +34,14 @@ pub const USAGE_FILE: &str = "TRIPLE_M_USAGE_FILE";
 /// The port Ollama listens on.
 const LOCAL_PORT: u16 = 11434;
 
+/// A quick model for the many small steps, next to a big one that plans.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Quick {
+    /// Names another quick model, or `off` to let the big one do everything.
+    pub setting: &'static str,
+    pub default_model: &'static str,
+}
+
 /// One service that speaks the common chat format.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Service {
@@ -49,6 +58,8 @@ pub struct Service {
     pub default_model: &'static str,
     /// The name of the field that limits a reply, thinking included.
     limit_field: &'static str,
+    /// Set when a quicker model does the steps.
+    pub quick: Option<Quick>,
     /// It costs money, so there is a limit for each day.
     pub paid: bool,
     /// What a person has to know before they choose it.
@@ -65,6 +76,7 @@ pub const SERVICES: &[Service] = &[
         model_setting: "QWEN_MODEL",
         default_model: "qwen4-max",
         limit_field: "max_completion_tokens",
+        quick: None,
         paid: true,
         notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Triple M reads is sent to Alibaba Cloud.",
     },
@@ -77,6 +89,10 @@ pub const SERVICES: &[Service] = &[
         model_setting: "NVIDIA_MODEL",
         default_model: "nvidia/nemotron-3-ultra-550b-a55b",
         limit_field: "max_tokens",
+        quick: Some(Quick {
+            setting: "NVIDIA_FAST_MODEL",
+            default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
+        }),
         paid: false,
         notice: "Free trial, for testing only. NVIDIA may use what is sent to improve its products, so do not use it with private or work code.",
     },
@@ -89,6 +105,7 @@ pub const SERVICES: &[Service] = &[
         model_setting: "TRIPLE_M_LOCAL_MODEL",
         default_model: "qwen4:35b-a3b",
         limit_field: "max_tokens",
+        quick: None,
         paid: false,
         notice: "Free, and what Triple M reads stays on this computer. It needs a strong computer, with about 25 GB of memory to spare.",
     },
@@ -193,6 +210,12 @@ pub struct ServiceClient {
     base: String,
     api_key: Option<String>,
     model: String,
+    /// Does the steps, while `model` plans, reviews and explains.
+    quick: Option<String>,
+    /// Both names, for the screen.
+    shown: String,
+    /// Set when the quick model kept giving unusable replies: the big one then does the steps too.
+    gave_up: AtomicBool,
     /// Only for a paid service.
     meter: Option<Meter>,
 }
@@ -232,16 +255,43 @@ impl ServiceClient {
             };
             base = format!("http://127.0.0.1:{port}/v1");
         }
+        let quick = service.quick.as_ref().and_then(|quick| {
+            let name = get(quick.setting).map(|m| m.trim().to_string());
+            let name = name.unwrap_or_else(|| quick.default_model.to_string());
+            (!name.eq_ignore_ascii_case("off") && name != model).then_some(name)
+        });
+        let shown = match &quick {
+            Some(quick) => format!("{quick}, planned by {model}"),
+            None => model.clone(),
+        };
         Ok(Self {
             service,
             base,
             api_key,
             model,
+            quick,
+            shown,
+            gave_up: AtomicBool::new(false),
             meter: match service.paid {
                 true => Some(Meter::from_settings(get)?),
                 false => None,
             },
         })
+    }
+
+    /// The quick model, while it is in use.
+    fn quick(&self) -> Option<&str> {
+        self.quick
+            .as_deref()
+            .filter(|_| !self.gave_up.load(Ordering::SeqCst))
+    }
+
+    /// The setting that names `model`.
+    fn setting_of(&self, model: &str) -> &'static str {
+        match &self.service.quick {
+            Some(quick) if self.quick.as_deref() == Some(model) => quick.setting,
+            _ => self.service.model_setting,
+        }
     }
 
     fn is_local(&self) -> bool {
@@ -306,7 +356,8 @@ impl ServiceClient {
                 )));
             }
         }
-        let text = self.chat_with(request, step, Duration::from_secs(2), |body| {
+        let model = self.quick().filter(|_| step).unwrap_or(&self.model);
+        let text = self.chat_with(model, request, step, Duration::from_secs(2), |body| {
             let sent = self.send("/chat/completions", Some(body));
             if let (Some(meter), Ok((200, reply))) = (&self.meter, &sent) {
                 meter.add(&day, tokens_of(body, reply));
@@ -318,19 +369,21 @@ impl ServiceClient {
             &text,
             &format!(
                 "{} returned an empty reply. Try again, or use another {}.",
-                self.service.label, self.service.model_setting
+                self.service.label,
+                self.setting_of(model)
             ),
         )
     }
 
     fn chat_with(
         &self,
+        model: &str,
         request: &ChatRequest,
         step: bool,
         delay: Duration,
         mut send: impl FnMut(&Value) -> Result<(u16, String), CoreError>,
     ) -> Result<String, CoreError> {
-        let mut body = openai_body(&self.model, request);
+        let mut body = openai_body(model, request);
         body[self.service.limit_field] = json!(if step {
             STEP_REPLY_TOKENS
         } else {
@@ -338,7 +391,11 @@ impl ServiceClient {
         });
         if step {
             // Steps are short decisions. Less thinking is quicker, and cheaper where it is paid.
-            body["reasoning_effort"] = json!("low");
+            if self.quick() == Some(model) {
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            } else {
+                body["reasoning_effort"] = json!("low");
+            }
             body["response_format"] = json!({"type": "json_object"});
         }
         let (mut status, mut text) = send_with_503_retry(&body, delay, &mut send)?;
@@ -352,12 +409,17 @@ impl ServiceClient {
                 break;
             };
             let before = fields.len();
-            if lower.contains("reasoning") || lower.contains("thinking") {
+            if ["reasoning", "thinking", "chat_template"]
+                .iter()
+                .any(|w| lower.contains(w))
+            {
                 fields.remove("reasoning_effort");
+                fields.remove("chat_template_kwargs");
             } else if lower.contains("response_format") || lower.contains("json") {
                 fields.remove("response_format");
             } else {
                 fields.remove("reasoning_effort");
+                fields.remove("chat_template_kwargs");
                 fields.remove("response_format");
             }
             if fields.len() == before {
@@ -368,15 +430,14 @@ impl ServiceClient {
         if status == 200 {
             Ok(text)
         } else {
-            Err(self.fail(self.explain(status, &text)))
+            Err(self.fail(self.explain(model, status, &text)))
         }
     }
 
     /// A plain sentence for a failed request, with a short excerpt of the reply.
-    fn explain(&self, status: u16, body: &str) -> String {
+    fn explain(&self, model: &str, status: u16, body: &str) -> String {
         let label = self.service.label;
         let key = self.service.key_setting.unwrap_or("the settings");
-        let model = &self.model;
         let lower = body.to_ascii_lowercase();
         let what = if lower.contains("freetieronly") || lower.contains("free quota") {
             format!("{label}: the free amount is used up, and your account is set not to pay.")
@@ -386,7 +447,7 @@ impl ServiceClient {
             match status {
                 401 | 403 => format!("{label} did not accept the key, or your account may not use '{model}'. Check {key}."),
                 404 if self.is_local() => format!("'{model}' is not on this computer yet. Run: ollama pull {model}"),
-                404 => format!("{label} does not know the model '{model}'. Check {}.", self.service.model_setting),
+                404 => format!("{label} does not know the model '{model}'. Check {}.", self.setting_of(model)),
                 // These words are what the agent looks for to wait and try again.
                 429 => format!("{label}: the limit was reached. Wait a minute and try again."),
                 503 => format!("{label} is temporarily busy. Wait a moment and try again."),
@@ -403,28 +464,29 @@ impl ServiceClient {
         if self.is_local() {
             let (status, text) = self.send("/models", None)?;
             if status != 200 {
-                return Err(self.fail(self.explain(status, &text)));
+                return Err(self.fail(self.explain(&self.model, status, &text)));
             }
             return if lists_model(&text, &self.model) {
                 Ok(())
             } else {
-                Err(self.fail(self.explain(404, &text)))
+                Err(self.fail(self.explain(&self.model, 404, &text)))
             };
         }
-        let mut body = openai_body(
-            &self.model,
-            &ChatRequest {
-                system: "Answer with one word.".into(),
-                user: "Say ok.".into(),
-            },
-        );
-        body[self.service.limit_field] = json!(16);
-        let (status, text) = self.send("/chat/completions", Some(&body))?;
-        if status == 200 {
-            Ok(())
-        } else {
-            Err(self.fail(self.explain(status, &text)))
+        for model in std::iter::once(&self.model).chain(&self.quick) {
+            let mut body = openai_body(
+                model,
+                &ChatRequest {
+                    system: "Answer with one word.".into(),
+                    user: "Say ok.".into(),
+                },
+            );
+            body[self.service.limit_field] = json!(16);
+            let (status, text) = self.send("/chat/completions", Some(&body))?;
+            if status != 200 {
+                return Err(self.fail(self.explain(model, status, &text)));
+            }
         }
+        Ok(())
     }
 }
 
@@ -445,7 +507,18 @@ impl ModelClient for ServiceClient {
     }
 
     fn model_name(&self) -> &str {
-        &self.model
+        match self.quick() {
+            Some(_) => &self.shown,
+            None => &self.model,
+        }
+    }
+
+    fn planner(&self) -> Option<&str> {
+        self.quick().map(|_| self.model.as_str())
+    }
+
+    fn escalate(&self) -> bool {
+        self.quick.is_some() && !self.gave_up.swap(true, Ordering::SeqCst)
     }
 
     fn max_input_bytes(&self) -> usize {
@@ -545,7 +618,7 @@ mod tests {
         let c = client("qwen", &[("QWEN_API_KEY", "k")]).unwrap();
         assert_eq!(c.model_name(), "qwen4-max");
         let mut seen = Vec::new();
-        let reply = c.chat_with(&request(), true, Duration::ZERO, |body| {
+        let reply = c.chat_with(&c.model, &request(), true, Duration::ZERO, |body| {
             seen.push(body.clone());
             Ok(if body.get("response_format").is_some() {
                 (400, "'response_format' json_object is not supported".into())
@@ -576,7 +649,7 @@ mod tests {
         ] {
             let mut calls = 0;
             let err = c
-                .chat_with(&request(), false, Duration::ZERO, |_| {
+                .chat_with(&c.model, &request(), false, Duration::ZERO, |_| {
                     calls += 1;
                     Ok((status, body.to_string()))
                 })
@@ -649,5 +722,41 @@ mod tests {
         assert!(lists_model(list, "qwen4:35b-a3b"));
         assert!(!lists_model(list, "qwen4"));
         assert!(!lists_model("not json", "qwen4"));
+    }
+
+    #[test]
+    fn nvidia_plans_with_a_big_model_and_works_with_a_quick_one() {
+        let key = ("NVIDIA_API_KEY", "k");
+        let c = client("nvidia", &[key]).unwrap();
+        let quick = c.quick().unwrap().to_string();
+        assert!(quick.contains("lightning"));
+        assert!(c.planner().unwrap().contains("ultra"));
+        assert!(c.model_name().contains("planned by"));
+        let sent = |model: &str| {
+            let mut seen = Value::Null;
+            c.chat_with(model, &request(), true, Duration::ZERO, |body| {
+                seen = body.clone();
+                Ok((200, String::new()))
+            })
+            .unwrap();
+            seen
+        };
+        let body = sent(&quick);
+        assert_eq!(body["model"], quick.as_str());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body["reasoning_effort"].is_null());
+        // A wrong name is blamed on the setting that holds it.
+        assert!(c.explain(&quick, 404, "").contains("NVIDIA_FAST_MODEL"));
+        assert!(c.explain(&c.model, 404, "").contains("NVIDIA_MODEL"));
+
+        // After bad replies the big one does it all, and only once.
+        assert!(c.escalate());
+        assert!(!c.escalate());
+        assert!(c.quick().is_none() && c.planner().is_none());
+        assert_eq!(c.model_name(), c.model);
+
+        let one = client("nvidia", &[key, ("NVIDIA_FAST_MODEL", "off")]).unwrap();
+        assert!(one.planner().is_none() && !one.escalate());
+        assert!(client("local", &[]).unwrap().planner().is_none());
     }
 }

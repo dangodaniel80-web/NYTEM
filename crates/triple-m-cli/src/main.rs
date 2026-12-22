@@ -850,6 +850,9 @@ fn run_agent_command(
             AgentEvent::ProviderChanged { from, to } => {
                 println!("  model changed from {from} to {to}. From here your code goes to {to}.");
             }
+            AgentEvent::Planning { model } => {
+                println!("  {model} is making the plan");
+            }
             AgentEvent::TryingAgain => {
                 println!("It broke something. One more try, now that it knows what.");
             }
@@ -1018,6 +1021,7 @@ mod tests {
             "QWEN_API_KEY",
             "QWEN_MODEL",
             "NVIDIA_API_KEY",
+            "NVIDIA_FAST_MODEL",
             "TRIPLE_M_LOCAL_PORT",
         ] {
             assert!(!project_may_set(name, "x"), "{name}");

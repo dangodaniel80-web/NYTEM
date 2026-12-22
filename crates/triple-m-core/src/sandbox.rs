@@ -79,7 +79,8 @@ const PYTHON: &[&str] = &[
     "Library/Python",
 ];
 
-/// What one command may do.
+/// What one command may do. Windows has no sandbox yet, so nothing reads it there.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[derive(Debug)]
 struct Policy {
     write: Vec<PathBuf>,

@@ -558,6 +558,9 @@ fn show_event(event: &AgentEvent) {
             );
         }
         AgentEvent::Thinking { .. } => {}
+        AgentEvent::Planning { model } => {
+            println!("  {}", format!("{model} is making the plan").dim());
+        }
         AgentEvent::TryingAgain => {
             println!();
             say(

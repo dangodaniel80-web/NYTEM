@@ -59,6 +59,15 @@ pub trait ModelClient: Send + Sync {
     fn model_name(&self) -> &str {
         ""
     }
+    /// The stronger model that makes the plan, when a quicker one does the steps. `None` means
+    /// that one model does everything.
+    fn planner(&self) -> Option<&str> {
+        None
+    }
+    /// Asks the model that `planner` names.
+    fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
+        self.complete(request)
+    }
     /// Called when the model keeps giving unusable replies. A client that has a stronger model
     /// to fall back on switches to it and returns true.
     fn escalate(&self) -> bool {
@@ -653,6 +662,15 @@ impl ModelClient for FallbackClient {
 
     fn complete_json(&self, request: &ChatRequest) -> Result<String, CoreError> {
         self.call(|c| c.complete_json(request))
+    }
+
+    fn planner(&self) -> Option<&str> {
+        self.current().planner()
+    }
+
+    fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
+        // Not worth changing models for: the work goes on without a plan.
+        self.current().plan(request)
     }
 
     fn escalate(&self) -> bool {

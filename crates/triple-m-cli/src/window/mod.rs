@@ -585,6 +585,7 @@ fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient
             "note",
             format!("Switched from {from} to {to}. From here your files go to {to}."),
         ),
+        AgentEvent::Planning { model } => app.say("note", format!("{model} is making the plan.")),
         AgentEvent::TryingAgain => app.say(
             "note",
             "It broke something. One more try, now that it knows what.",
