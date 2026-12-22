@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use triple_m_core::model::local_only;
+use triple_m_core::services::{service, Service, ServiceClient, SERVICES};
 
 /// Where the saved settings live: `%APPDATA%\triple-m\config.env` on Windows, otherwise
 /// `$XDG_CONFIG_HOME/triple-m/config.env` or `~/.config/triple-m/config.env`.
@@ -28,17 +30,21 @@ fn config_path_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
     Some(base.join("triple-m").join("config.env"))
 }
 
-/// The file's text with the `GROQ_API_KEY` line set to `key`, keeping every other line.
-pub fn with_key(existing: &str, key: &str) -> String {
+/// The file's text with these settings changed, keeping every other line.
+fn with_settings(existing: &str, settings: &[(&str, &str)]) -> String {
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| {
-            let t = l.trim_start();
-            !(t.starts_with("GROQ_API_KEY=") || t.starts_with("GROQ_API_KEY ="))
+            let name = l.split('=').next().unwrap_or("").trim();
+            !settings.iter().any(|(changed, _)| *changed == name)
         })
         .map(str::to_string)
         .collect();
-    lines.push(format!("GROQ_API_KEY={key}"));
+    lines.extend(
+        settings
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
     lines.join("\n") + "\n"
 }
 
@@ -77,12 +83,21 @@ fn read_secret(prompt: &str) -> Option<String> {
     result.map(|t| t.trim().to_string())
 }
 
-pub fn save_key(path: &std::path::Path, key: &str) -> Result<()> {
+/// Whether a key can be written to the settings file as it is. A quote, `$`, `#` or `\\` would be
+/// read back as something else.
+pub fn is_plain_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"\"'`$#\\".contains(c))
+}
+
+pub fn save_settings(path: &std::path::Path, settings: &[(&str, &str)]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let old = std::fs::read_to_string(path).unwrap_or_default();
-    let text = with_key(&old, key);
+    let text = with_settings(&old, settings);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -97,6 +112,119 @@ pub fn save_key(path: &std::path::Path, key: &str) -> Result<()> {
     #[cfg(not(unix))]
     std::fs::write(path, text)?;
     Ok(())
+}
+
+/// Checks a model and its key, then saves the choice in your own settings file. No service means
+/// the free Groq model. Returns the settings it saved.
+pub fn check_and_save(
+    service: Option<&'static Service>,
+    key: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut settings = vec![(
+        "TRIPLE_M_PROVIDER",
+        service.map_or("auto", |s| s.name).to_string(),
+    )];
+    if let (Some(name), Some(key)) = (key_setting(service), key) {
+        settings.push((name, key.to_string()));
+    }
+    let get = |name: &str| {
+        let new = settings.iter().find(|(n, _)| *n == name);
+        new.map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    };
+    match service {
+        Some(service) => ServiceClient::from_settings(service, &get)
+            .and_then(|client| client.check())
+            .map_err(|e| e.to_string())?,
+        None => triple_m_core::model::check_groq_key(key.unwrap_or_default())?,
+    }
+    let path = config_path().ok_or("Your settings folder was not found.")?;
+    let plain: Vec<(&str, &str)> = settings.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    save_settings(&path, &plain).map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+pub fn key_setting(service: Option<&'static Service>) -> Option<&'static str> {
+    service.map_or(Some("GROQ_API_KEY"), |s| s.key_setting)
+}
+
+/// `/model` and `triple-m model`: without a name it lists the choices, with one it switches.
+/// Returns whether it switched.
+pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
+    use crossterm::style::Stylize;
+    use std::io::IsTerminal;
+    let Some(name) = name else {
+        println!("  Models you can use:");
+        let services = SERVICES
+            .iter()
+            .map(|s| (s.name, format!("{}. {}", s.label, s.notice)));
+        let groq = ("groq", "Free. The default. Sent to Groq.".to_string());
+        for (name, what) in std::iter::once(groq).chain(services) {
+            let width = crate::chat::columns().saturating_sub(15);
+            for (i, line) in crate::chat::fold(&what, width).iter().enumerate() {
+                let name = if i == 0 { name } else { "" };
+                println!("    {}  {line}", format!("{name:<8}").bold());
+            }
+        }
+        println!("  To switch, type for example: {call}model local");
+        return Ok(false);
+    };
+    let service = service(name);
+    if service.is_none() && !["groq", "auto"].contains(&name.trim().to_ascii_lowercase().as_str()) {
+        bail!("There is no model called '{name}'. Type {call}model to see the list.");
+    }
+    if local_only() && service.is_none_or(|s| s.name != "local") {
+        bail!("Offline mode is on, so only a model on this computer can be used.");
+    }
+    if !io::stdin().is_terminal() {
+        bail!("This needs a keyboard. Run it in a terminal.");
+    }
+    if let Some(service) = service {
+        crate::chat::say(
+            &format!("{}: {}", service.label, service.notice),
+            crate::chat::plain,
+        );
+        print!("  Use it? [y] yes   [n] no  ");
+        let _ = io::stdout().flush();
+        let yes = crate::chat::ask_key() == 'y';
+        println!();
+        if !yes {
+            println!("  Nothing changed.");
+            return Ok(false);
+        }
+    }
+    let page = service.map_or("https://console.groq.com/keys", |s| s.page);
+    let known = key_setting(service).and_then(|name| std::env::var(name).ok());
+    let mut key = known
+        .filter(|k| !k.trim().is_empty())
+        .map(|k| k.trim().to_string());
+    // A saved key is tried first. When it is refused, a new one is asked for, once.
+    let mut asked = false;
+    let settings = loop {
+        if key.is_none() && key_setting(service).is_some() {
+            println!("  Get a key here: {page}");
+            asked = true;
+            let typed = read_secret("  Paste the key (nothing is shown): ").unwrap_or_default();
+            if !is_plain_key(&typed) {
+                bail!("That does not look like a key. Nothing changed.");
+            }
+            key = Some(typed);
+        }
+        println!("  Checking...");
+        match check_and_save(service, key.as_deref()) {
+            Ok(settings) => break settings,
+            Err(e) if asked || key.is_none() => bail!("{e} Nothing changed."),
+            Err(e) => {
+                println!("  {e}");
+                key = None;
+            }
+        }
+    };
+    for (name, value) in settings {
+        std::env::set_var(name, value);
+    }
+    println!("  Done. This model is used from now on.");
+    Ok(true)
 }
 
 /// `triple-m setup`: ask for the free Groq key once, check it, and save it.
@@ -114,21 +242,22 @@ pub fn run_setup() -> Result<()> {
     let Some(key) = read_secret("Groq key: ") else {
         bail!("setup stopped. Nothing was saved.");
     };
-    if key.is_empty() || key.contains(char::is_whitespace) {
-        bail!("that does not look like a key (empty or has spaces). Nothing was saved.");
+    if !is_plain_key(&key) {
+        bail!(
+            "that does not look like a key (empty, or it has spaces or quotes). Nothing was saved."
+        );
     }
     print!("Checking the key with Groq... ");
     let _ = io::stdout().flush();
-    match triple_m_core::model::check_groq_key(&key) {
-        Ok(()) => println!("accepted."),
+    match check_and_save(None, Some(&key)) {
+        Ok(_) => println!("accepted."),
         Err(e) => bail!("{e} Nothing was saved."),
     }
-    save_key(&path, &key)?;
     println!("Saved in {}", path.display());
     println!("The key is only in that file in your own user folder. It is never printed or sent anywhere except Groq.");
     println!();
     println!("All set. Open a project folder and type: triple-m");
-    println!("To check everything any time, type: triple-m doctor");
+    println!("Another model: triple-m model. To check everything: triple-m doctor");
     Ok(())
 }
 
@@ -172,7 +301,8 @@ pub fn run_doctor() -> Result<()> {
         .trim()
         .to_ascii_lowercase();
     // The Groq key is only tested when Groq is in use.
-    if provider != "gemini" {
+    let service = triple_m_core::services::service(&provider);
+    if provider != "gemini" && service.is_none() {
         if let Some(key) = get("GROQ_API_KEY") {
             match triple_m_core::model::check_groq_key(key.trim()) {
                 Ok(()) => println!("[ok]   Groq key accepted"),
@@ -189,6 +319,10 @@ pub fn run_doctor() -> Result<()> {
             if c.provider() == "gemini" {
                 println!("[info] the Gemini key is not tested here; send a message to try it");
             }
+            if let Some(service) = service {
+                println!("[info] {}", service.notice);
+                println!("[info] it is not tested here; send a message to try it");
+            }
         }
         Err(e) => {
             problems += 1;
@@ -198,6 +332,7 @@ pub fn run_doctor() -> Result<()> {
             );
         }
     }
+    println!("[info] {}", triple_m_core::sandbox::status());
     println!();
     println!("Tools your own projects may need (triple-m itself needs none of them):");
     for (name, program) in [
@@ -226,9 +361,11 @@ mod tests {
 
     #[test]
     fn the_key_line_is_replaced_and_other_lines_kept() {
-        let out = with_key("A=1\nGROQ_API_KEY=old\nB=2\n", "new");
-        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\n");
-        assert_eq!(with_key("", "k"), "GROQ_API_KEY=k\n");
+        let new = [("GROQ_API_KEY", "new"), ("TRIPLE_M_PROVIDER", "auto")];
+        let out = with_settings("A=1\nGROQ_API_KEY = old\nB=2\n", &new);
+        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\nTRIPLE_M_PROVIDER=auto\n");
+        assert_eq!(with_settings("", &new[..1]), "GROQ_API_KEY=new\n");
+        assert!(is_plain_key("sk-ab_C.9") && !is_plain_key("a\nB=1") && !is_plain_key("a$b"));
     }
 
     #[test]

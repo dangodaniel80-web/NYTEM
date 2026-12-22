@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the built triple-m binary in a fresh temporary folder and checks real behaviour.
 Needs no network and no model. Usage: smoke.py PATH_TO_BINARY"""
-import os, re, subprocess, sys, tempfile, threading, urllib.error, urllib.request
+import http.server, json, os, re, subprocess, sys, tempfile, threading, urllib.error, urllib.request
 
 BIN = os.path.abspath(sys.argv[1])
 failures = []
@@ -66,6 +66,73 @@ check("a missing folder gives a clear error", code != 0 and "nope-missing" in ou
 home = tempfile.mkdtemp(prefix="tm home ")
 code, out = run(["doctor"], root, {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""})
 check("doctor without a key says how to fix it", code != 0 and "triple-m setup" in out, out)
+
+own = {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""}
+for command in ("changes", "undo", "redo"):
+    code, out = run([command] + ([] if command == "changes" else ["--yes"]), root, own)
+    check(f"{command} says so when there is nothing yet", code != 0 and "not changed anything" in out, out)
+code, out = run(["undo"], root, own)
+check("undo without a keyboard asks for --yes", code != 0 and "--yes" in out, out)
+code, out = run(["model"], root, own)
+check("model lists the choices and marks the paid one", code == 0 and "groq" in out and "Paid." in out, out)
+code, out = run(["model", "banana"], root, own)
+check("an unknown model is refused", code != 0 and "banana" in out, out)
+code, out = run(["do", "hi", "--root", os.path.join(root, "nope-missing")], root, own)
+check("do takes the job as plain words", code != 0 and "nope-missing" in out, out)
+tested = tempfile.mkdtemp(prefix="tm test ")
+code, out = run(["test", "--root", tested], root, own)
+check("test says when there are no tests", code != 0 and "no tests" in out, out)
+program = "python" if os.name == "nt" else "python3"
+for wanted, text in ((0, "pass"), (1, "raise SystemExit(3)")):
+    open(os.path.join(tested, "checks.toml"), "w").write(f'[[check]]\nname = "t"\ncommand = ["{program}", "-c", "{text}"]\n')
+    code, out = run(["test", "--root", tested], root, own)
+    check(f"test exits {wanted}", code == wanted and "Result:" in out, out)
+
+# The whole way with a stand-in for the model: a job, then undo and redo from other starts.
+work = tempfile.mkdtemp(prefix="tm job ")
+calc = os.path.join(work, "calc.py")
+open(calc, "w").write("def add(a, b):\n    return a - b\n")
+open(os.path.join(work, "test_calc.py"), "w").write(
+    "import unittest, calc\nclass T(unittest.TestCase):\n    def test(self): self.assertEqual(calc.add(1, 2), 3)\n")
+open(os.path.join(work, "checks.toml"), "w").write(
+    f'[[check]]\nname = "t"\ncommand = ["{program}", "-B", "-m", "unittest", "-q"]\n')
+replies = [
+    {"action": "search", "input": "RETURN A", "reason": "find it"},
+    {"action": "replace_text", "path": "calc.py", "old": "a - b", "new": "a + b", "reason": "wrong sign"},
+    {"action": "run_command", "command": [program, "-B", "-m", "unittest", "-q"], "reason": "prove it"},
+    {"action": "finish", "report": "It adds now."},
+]
+asked = []
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        asked.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        reply = replies[min(len(asked), len(replies)) - 1]
+        body = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+local = dict(own, TRIPLE_M_PROVIDER="local", TRIPLE_M_LOCAL_PORT=str(server.server_port))
+code, out = run(["do", "fix add", "--root", work], work, local)
+fixed = "a + b" in open(calc).read()
+check("a job is done and proven", code == 0 and fixed and "Proven fixed" in out, out)
+check("search tells the model where a text is", len(asked) > 1 and "calc.py:2: return a - b" in asked[1], str(asked[1:2]))
+for command, wanted in (("undo", "a - b"), ("redo", "a + b"), ("undo", "a - b")):
+    code, out = run([command, "--root", work, "--yes"], work, own)
+    check(f"{command} moves the files", code == 0 and wanted in open(calc).read(), out)
+code, out = run(["changes", "--root", work], work, own)
+check("changes shows the lines", code == 0 and "- " in out and "a + b" in out, out)
+check("nothing about the job is kept in the project", sorted(os.listdir(os.path.join(work, ".triple-m"))) == [".gitignore", "snapshots"], "")
+server.shutdown()
 
 hostile = tempfile.mkdtemp(prefix="tm env ")
 open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nTRIPLE_M_LOCAL_ONLY=1\n")

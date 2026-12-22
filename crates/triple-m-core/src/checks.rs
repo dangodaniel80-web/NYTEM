@@ -101,14 +101,25 @@ pub fn parse_checks(text: &str) -> Result<Vec<CheckSpec>, CoreError> {
 
 /// Runs one check in `root` and stops it after `limit`.
 pub fn run_check(spec: &CheckSpec, root: &Path, limit: Duration) -> CheckResult {
-    run_inner(spec, root, limit, false)
+    run_inner(spec, root, limit, false, None).0
 }
 
 /// Like `run_check`, but the command is started without any environment variable whose name
 /// looks like a secret (KEY, TOKEN, SECRET, PASSWORD, ...), so a command chosen by a model does
 /// not inherit your API keys.
 pub fn run_check_scrubbed(spec: &CheckSpec, root: &Path, limit: Duration) -> CheckResult {
-    run_inner(spec, root, limit, true)
+    run_inner(spec, root, limit, true, None).0
+}
+
+/// Like `run_check_scrubbed`, but also returns everything that was printed (up to the capture
+/// limit), and stops the command when `cancel` is set.
+pub(crate) fn run_check_full(
+    spec: &CheckSpec,
+    root: &Path,
+    limit: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (CheckResult, String) {
+    run_inner(spec, root, limit, true, cancel)
 }
 
 /// True for names such as GROQ_API_KEY, GITHUB_TOKEN or DB_PASSWORD.
@@ -134,8 +145,13 @@ pub fn looks_like_secret_name(name: &str) -> bool {
 
 /// On Windows, tools such as npm are `.cmd` files, which are not found by their bare name. This
 /// looks for them where the system would. Elsewhere the name is used as it is.
-fn find_program(program: &str) -> std::path::PathBuf {
-    if cfg!(windows) && !program.contains(['/', '\\', '.']) {
+fn find_program(root: &Path, program: &str) -> std::path::PathBuf {
+    // Windows looks for `./tool` from the folder triple-m was started in. Everywhere else, and
+    // here, it means the one in the project.
+    if cfg!(windows) && program.contains(['/', '\\']) {
+        return root.join(program);
+    }
+    if cfg!(windows) && !program.contains('.') {
         if let Some(found) = std::env::var_os("PATH").and_then(|path| find_in(&path, program)) {
             return found;
         }
@@ -150,19 +166,26 @@ fn find_in(path: &std::ffi::OsStr, program: &str) -> Option<std::path::PathBuf> 
         .find(|file| file.is_file())
 }
 
-fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> CheckResult {
+fn run_inner(
+    spec: &CheckSpec,
+    root: &Path,
+    limit: Duration,
+    scrub: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (CheckResult, String) {
     let (program, args) = match spec.command.split_first() {
         Some(parts) => parts,
         None => {
-            return CheckResult {
+            let result = CheckResult {
                 name: spec.name.clone(),
                 status: CheckStatus::NotRunnable("no program".into()),
                 tail: Vec::new(),
-            }
+            };
+            return (result, String::new());
         }
     };
     tracing::info!(check = %spec.name, "running check");
-    let mut command = Command::new(find_program(program));
+    let mut command = Command::new(find_program(root, program));
     command
         .args(args)
         .current_dir(root)
@@ -171,19 +194,35 @@ fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> Che
         .stderr(Stdio::piped());
     if scrub {
         for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(looks_like_secret_name) {
+            // Git settings given this way come in sets. With only the names removed, for having KEY
+            // in them, every git command would fail.
+            let git = |n: &str| {
+                ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+                    .iter()
+                    .any(|part| n.starts_with(part))
+            };
+            if name
+                .to_str()
+                .is_some_and(|n| looks_like_secret_name(n) || git(n))
+            {
                 command.env_remove(&name);
             }
         }
     }
-    let mut child = match command.spawn() {
+    let started = if scrub {
+        crate::sandbox::spawn(command, root, &spec.command)
+    } else {
+        command.spawn()
+    };
+    let mut child = match started {
         Ok(child) => child,
         Err(err) => {
-            return CheckResult {
+            let result = CheckResult {
                 name: spec.name.clone(),
                 status: CheckStatus::NotRunnable(err.to_string()),
                 tail: Vec::new(),
-            }
+            };
+            return (result, String::new());
         }
     };
 
@@ -197,6 +236,11 @@ fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> Che
                 let _ = child.kill();
                 let _ = child.wait();
                 break CheckStatus::TimedOut;
+            }
+            Ok(None) if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break CheckStatus::NotRunnable("it was stopped".to_string());
             }
             Ok(None) => thread::sleep(Duration::from_millis(50)),
             Err(err) => break CheckStatus::NotRunnable(err.to_string()),
@@ -223,11 +267,12 @@ fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> Che
     let lines: Vec<String> = output.lines().map(str::to_string).collect();
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].to_vec();
     tracing::info!(check = %spec.name, ?status, "check finished");
-    CheckResult {
+    let result = CheckResult {
         name: spec.name.clone(),
         status,
         tail,
-    }
+    };
+    (result, output)
 }
 
 impl CheckStatus {

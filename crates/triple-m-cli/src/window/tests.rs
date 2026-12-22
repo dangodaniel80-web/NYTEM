@@ -28,12 +28,19 @@ struct Window {
 
 impl Window {
     fn open(project: Option<PathBuf>, replies: &[Value]) -> Self {
+        Self::open_with(project, None, replies)
+    }
+
+    fn open_with(project: Option<PathBuf>, memory: Option<PathBuf>, replies: &[Value]) -> Self {
         let replies: VecDeque<String> = replies.iter().map(Value::to_string).collect();
         let replies = Arc::new(Mutex::new(replies));
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
             let make: MakeClient = Box::new(move |_| Ok(Box::new(Script(replies.clone()))));
-            serve(project, make, |url| send.send(url.to_string()).unwrap()).unwrap();
+            serve(project, memory, make, |url| {
+                send.send(url.to_string()).unwrap()
+            })
+            .unwrap();
         });
         let url = receive.recv().unwrap();
         let (base, code) = url.split_once("/#").unwrap();
@@ -97,7 +104,7 @@ impl Window {
 fn nothing_works_without_the_key_and_the_link_works_once() {
     let w = Window::open(None, &[]);
     for path in [
-        "goal", "answer", "stop", "mode", "undo", "folders", "project", "key",
+        "goal", "answer", "stop", "mode", "undo", "folders", "project", "model",
     ] {
         let (status, _) = w.post(&format!("/api/{path}"), &[(KEY_HEADER, "wrong")], json!({}));
         assert_eq!(status, 401, "{path}");
@@ -132,6 +139,32 @@ fn other_websites_and_other_names_are_refused_even_with_the_key() {
         json!({}),
     );
     assert_eq!(status, 200);
+}
+
+/// Refusing before the whole request has arrived makes the server drop the connection, and the
+/// page then sees a broken connection in place of the reason.
+#[test]
+fn a_refused_request_is_read_to_its_end_so_the_reason_arrives() {
+    use std::io::{Read, Write};
+    let w = Window::open(None, &[]);
+    let host = w.base.trim_start_matches("http://");
+    for origin in ["", "Origin: https://evil.example\r\n"] {
+        let mut socket = std::net::TcpStream::connect(host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // The second request shows that the connection is still good after the first refusal.
+        for _ in 0..2 {
+            let head = format!("POST /api/stop HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+            socket.write_all(head.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            socket.write_all(b"{}").unwrap();
+            let mut answer = [0u8; 4096];
+            let size = socket.read(&mut answer).unwrap();
+            let answer = String::from_utf8_lossy(&answer[..size]).to_string();
+            assert!(answer.starts_with("HTTP/1.1 40"), "{answer:?}");
+        }
+    }
 }
 
 #[test]
@@ -175,6 +208,9 @@ fn a_whole_home_folder_or_disk_is_not_a_project() {
         .unwrap()
         .to_path_buf();
     assert!(check_project(&root).is_err());
+    if let Some(desktop) = home().map(|h| h.join("Desktop")).filter(|d| d.is_dir()) {
+        assert!(check_project(&desktop).is_err());
+    }
     let d = tempfile::tempdir().unwrap();
     assert!(check_project(d.path()).is_ok());
     assert!(check_project(&d.path().join("missing")).is_err());
@@ -209,7 +245,7 @@ fn a_change_waits_for_a_yes_then_can_be_undone_and_brought_back() {
     );
 
     // The change, then the project's check: each is asked about.
-    for expected in ["Write the file shop.rs?", "Run rustc"] {
+    for expected in ["Write the file shop.rs?", "Run your project's own tests?"] {
         let state = w.wait(&key, |s| {
             s["question"]["title"]
                 .as_str()
@@ -232,7 +268,7 @@ fn a_change_waits_for_a_yes_then_can_be_undone_and_brought_back() {
 
     assert_eq!(w.post("/api/undo", &auth, json!({})).0, 200);
     assert!(std::fs::read_to_string(&file).unwrap().contains('1'));
-    assert_eq!(w.state(&key)["undone"], true);
+    assert_eq!(w.state(&key)["receipt"]["undone"], true);
     assert_eq!(w.post("/api/undo", &auth, json!({})).0, 200);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
 }
@@ -293,6 +329,81 @@ fn broken_work_is_put_back_can_be_used_anyway_and_put_back_again() {
     }
 }
 
+#[test]
+fn undo_is_still_there_after_a_restart_and_a_look_job_changes_nothing() {
+    let d = shop();
+    let file = d.path().join("shop.rs");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let settings = tempfile::tempdir().unwrap();
+    let memory = settings.path().join("new/last-window.json");
+    let new = "pub fn total() -> u8 { 2 }\n";
+    let first = Window::open_with(
+        Some(d.path().to_path_buf()),
+        Some(memory.clone()),
+        &[
+            write(new),
+            json!({"action": "finish", "report": "ok"}),
+            write(new),
+        ],
+    );
+    let key = first.enter();
+    let auth = [(KEY_HEADER, key.as_str())];
+    // A job that only looks: the model asks for a change and is refused without a question.
+    first.post("/api/goal", &auth, json!({"text": "x", "look": true}));
+    let state = first.wait(&key, |s| s["running"] == false);
+    assert!(state["receipt"].is_null());
+    assert_eq!(state["mode"], "ask");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+
+    first.post("/api/goal", &auth, json!({"text": "x"}));
+    let state = first.wait(&key, |s| s["question"].is_object());
+    let id = &state["question"]["id"];
+    first.post("/api/answer", &auth, json!({"id": id, "answer": "all"}));
+    first.wait(&key, |s| s["receipt"].is_object());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
+    for _ in 0..100 {
+        if std::fs::read_to_string(&memory).is_ok_and(|t| t.contains("still_working")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let second = Window::open_with(None, Some(memory), &[]);
+    let key = second.enter();
+    let auth = [(KEY_HEADER, key.as_str())];
+    assert_eq!(second.state(&key)["receipt"]["verdict"], "still_working");
+    assert_eq!(second.post("/api/undo", &auth, json!({})).0, 200);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+}
+
+#[test]
+fn leaving_the_page_during_an_undo_does_not_lock_the_window() {
+    use std::io::Write;
+    let d = shop();
+    for n in 0..1500 {
+        std::fs::write(d.path().join(format!("f{n}.txt")), "x").unwrap();
+    }
+    let w = Window::open(
+        Some(d.path().to_path_buf()),
+        &[write("pub fn total() -> u8 { 2 }\n")],
+    );
+    let key = w.enter();
+    let auth = [(KEY_HEADER, key.as_str())];
+    w.post("/api/mode", &auth, json!({"mode": "auto"}));
+    w.post("/api/goal", &auth, json!({"text": "x"}));
+    w.wait(&key, |s| s["running"] == false && s["receipt"].is_object());
+    let host = w.base.trim_start_matches("http://");
+    let mut socket = std::net::TcpStream::connect(host).unwrap();
+    write!(socket, "POST /api/undo HTTP/1.1\r\nHost: {host}\r\n{KEY_HEADER}: {key}\r\nContent-Length: 0\r\n\r\n").unwrap();
+    w.wait(&key, |s| {
+        s["running"] == true || s["receipt"]["undone"] == true
+    });
+    drop(socket);
+    w.wait(&key, |s| {
+        s["running"] == false && s["receipt"]["undone"] == true
+    });
+}
+
 /// Not a check: opens the window with a scripted model so the page can be looked at.
 /// TRIPLE_M_DEMO=<folder> cargo test -p triple-m-cli try_it -- --ignored --nocapture
 #[test]
@@ -305,4 +416,19 @@ fn try_it() {
     let w = Window::open(Some(folder.join("project")), &replies);
     println!("LINK {}/#{}", w.base, w.code);
     std::thread::sleep(Duration::from_secs(100));
+}
+
+#[test]
+fn a_paid_model_is_not_chosen_without_a_clear_yes() {
+    let window = Window::open(None, &[]);
+    let key = window.enter();
+    let headers = [("X-Triple-M-Key", key.as_str())];
+    let choose = |body: Value| window.post("/api/model", &headers, body);
+    let (status, body) = choose(json!({ "model": "qwen", "key": "k" }));
+    assert_eq!(status, 400);
+    assert!(body.to_string().contains("tick the box"), "{body}");
+    assert_eq!(choose(json!({ "model": "other", "key": "k" })).0, 400);
+    // A line break would add a setting of its own to the file.
+    let two = json!({ "model": "groq", "key": "k\nTRIPLE_M_PROVIDER=qwen" });
+    assert_eq!(choose(two).0, 400);
 }

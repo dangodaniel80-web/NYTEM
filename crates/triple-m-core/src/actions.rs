@@ -11,7 +11,7 @@
 //! - a short list of programs is refused: ones that can wipe a disk, take over the machine, or
 //!   send files out.
 //!
-//! This is a guard against mistakes, not a sandbox. A command you allow runs with your own
+//! This is a guard against mistakes. The sandbox is in `sandbox`. Without it, a command you allow runs with your own
 //! permissions and can do anything your account can, including things the list does not name.
 
 use std::fs;
@@ -38,9 +38,14 @@ const MAX_PART_BYTES: usize = 2_000;
 /// Tools that only look. Available when changes are allowed, because fixing something needs the
 /// file contents. File contents are sent to the model.
 pub const LOOK_TOOLS: &[(&str, &str)] = &[
+    ("search", "finds a text in the project's files and in their names, upper or lower case, and shows each place as path:line. The quickest way to find where something is. Input: the text, exactly as it stands in the code (no patterns). Optional extra field \"path\": a folder or file to search in."),
     ("list_files", "lists files in the project (3 levels deep). Input: a folder path, or empty for the project root."),
     ("read_file", "shows a file's text, 3,000 bytes at a time. Input: the path. Optional extra field \"start\": the line number to start from."),
 ];
+
+const MAX_SEARCH_RESULTS: usize = 40;
+const MAX_SEARCH_LINE: usize = 160;
+const MAX_SEARCH_FILES: usize = 20_000;
 
 /// Tools that change things. Each one needs approval.
 pub const CHANGE_TOOLS: &[(&str, &str)] = &[
@@ -233,6 +238,109 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, truncated:
             out.push(shown);
         }
     }
+}
+
+/// `search`: every line that holds `text`, whatever the case, below `within`.
+pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
+    let wanted = text.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Err("search needs the text to look for.".to_string());
+    }
+    let start = match within.trim() {
+        "" | "." => root.to_path_buf(),
+        path => confine(root, path)?,
+    };
+    if fs::symlink_metadata(&start).is_err() {
+        return Err("there is nothing at that path.".to_string());
+    }
+    let (mut files, mut found, mut more) = (Vec::new(), Vec::new(), false);
+    let mut complete = collect_searchable(&start, &mut files);
+    files.sort();
+    'files: for file in &files {
+        let shown = display(root, file);
+        if shown.to_lowercase().contains(&wanted) {
+            found.push(format!("{shown} (the file's name)"));
+        }
+        let Ok(content) = fs::read(file) else {
+            complete = false;
+            continue;
+        };
+        let Ok(content) = String::from_utf8(content) else {
+            continue;
+        };
+        let content = crate::secrets::mask_private_key_bodies(&content);
+        for (i, line) in content.lines().enumerate() {
+            let Some(at) = line.to_lowercase().find(&wanted) else {
+                continue;
+            };
+            if found.len() >= MAX_SEARCH_RESULTS {
+                more = true;
+                break 'files;
+            }
+            // Of a very long line, show the part around the place.
+            let before = line.char_indices().filter(|(byte, _)| *byte < at).count();
+            let part: String = line
+                .chars()
+                .skip(before.saturating_sub(MAX_SEARCH_LINE / 2))
+                .take(MAX_SEARCH_LINE)
+                .collect();
+            found.push(format!("{shown}:{}: {}", i + 1, part.trim()));
+        }
+    }
+    let mut out = if found.is_empty() {
+        "(not found)\n".to_string()
+    } else {
+        found.join("\n") + "\n"
+    };
+    if more {
+        out.push_str(&format!(
+            "[stopped at {MAX_SEARCH_RESULTS} places. Search for a longer text, or in one folder.]\n"
+        ));
+    }
+    if !complete {
+        out.push_str(
+            "[some files were too big or could not be read, so they were not searched.]\n",
+        );
+    }
+    Ok(out)
+}
+
+/// The files that `search` looks in. Returns false when some were left out for their size or
+/// number.
+fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
+    const SKIP: &[&str] = &[
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".next",
+    ];
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_file() {
+        if meta.len() > MAX_READ_FILE_BYTES || files.len() >= MAX_SEARCH_FILES {
+            return false;
+        }
+        files.push(path.to_path_buf());
+        return true;
+    }
+    if !meta.is_dir() {
+        // A link. Where it leads may be outside the project.
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_protected_name(&name) && !SKIP.contains(&name.as_str()) {
+            complete &= collect_searchable(&entry.path(), files);
+        }
+    }
+    complete
 }
 
 /// `read_file`: up to `READ_CHUNK_BYTES` of a text file, from line `start` (default 1).
@@ -900,6 +1008,11 @@ pub fn apply(root: &Path, mutation: &Mutation) -> Result<String, String> {
                 text.push_str("\nLast output lines:\n");
                 text.push_str(&result.tail.join("\n"));
             }
+            if result.status != CheckStatus::Passed
+                && crate::sandbox::looks_blocked(&result.tail.join("\n"))
+            {
+                text.push_str(&format!("\n[{}]", crate::sandbox::HINT));
+            }
             Ok(text)
         }
     }
@@ -912,6 +1025,45 @@ mod tests {
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn search_finds_lines_and_names_but_never_protected_files() {
+        let d = dir();
+        fs::create_dir_all(d.path().join("src/deep/er/still")).unwrap();
+        fs::create_dir_all(d.path().join("node_modules")).unwrap();
+        fs::write(
+            d.path().join("src/deep/er/still/a.rs"),
+            "one\nfn Total() {}\n",
+        )
+        .unwrap();
+        fs::write(d.path().join("src/total.txt"), "nothing\n").unwrap();
+        fs::write(d.path().join("src/bin"), [0u8, 255, 1]).unwrap();
+        for hidden in [".env", "node_modules/x.js", "id_rsa"] {
+            fs::write(d.path().join(hidden), "total=1\n").unwrap();
+        }
+        let out = search(d.path(), "total", "").unwrap();
+        assert_eq!(
+            out,
+            "src/deep/er/still/a.rs:2: fn Total() {}\nsrc/total.txt (the file's name)\n"
+        );
+        assert_eq!(search(d.path(), "absent", "src").unwrap(), "(not found)\n");
+        assert!(search(d.path(), "total", "../").is_err());
+        assert!(search(d.path(), "total", ".env").is_err());
+        assert!(search(d.path(), " ", "").is_err());
+    }
+
+    #[test]
+    fn search_stops_at_a_limit_and_shows_the_right_part_of_a_long_line() {
+        let d = dir();
+        fs::write(d.path().join("a.txt"), "word\n".repeat(100)).unwrap();
+        assert!(search(d.path(), "word", "")
+            .unwrap()
+            .contains("[stopped at"));
+        let long = format!("{}needle{}", "é".repeat(5000), "x".repeat(5000));
+        fs::write(d.path().join("b.txt"), long).unwrap();
+        let out = search(d.path(), "needle", "b.txt").unwrap();
+        assert!(out.contains("needle") && out.len() < 600, "{out}");
     }
 
     #[test]

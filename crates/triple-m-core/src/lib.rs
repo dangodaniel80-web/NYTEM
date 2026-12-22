@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod agent;
 pub mod backlog;
+mod basic;
 pub mod capabilities;
 pub mod capability;
 pub mod checks;
@@ -19,7 +20,9 @@ pub mod review;
 pub mod rules;
 pub mod rules_review;
 pub mod runner;
+pub mod sandbox;
 pub mod secrets;
+pub mod services;
 pub mod snapshot;
 
 #[cfg(test)]
