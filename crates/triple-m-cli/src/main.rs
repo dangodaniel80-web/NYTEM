@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::time::Duration;
 use triple_m_core::agent::{
-    AgentConfig, AgentEvent, DEFAULT_CHANGE_STEPS, DEFAULT_GOAL, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
+    default_change_steps, AgentConfig, AgentEvent, DEFAULT_GOAL, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
     MAX_CHANGE_STEPS,
 };
 use triple_m_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
@@ -761,7 +761,7 @@ fn run_agent_command(
     let client = client_from_settings(|key| std::env::var(key).ok())?;
     let provider = client.provider().to_string();
     let default_steps = if changes {
-        DEFAULT_CHANGE_STEPS
+        default_change_steps(client.as_ref())
     } else {
         MAX_AGENT_STEPS
     };

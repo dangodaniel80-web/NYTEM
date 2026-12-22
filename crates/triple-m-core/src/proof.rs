@@ -27,7 +27,7 @@ use crate::review::cap;
 use crate::snapshot::{self, Change};
 
 /// The longest the project's check may run, each time.
-pub const PROOF_TIMEOUT: Duration = Duration::from_secs(300);
+pub const PROOF_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How a project checks itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +71,12 @@ pub fn find_check(root: &Path) -> Option<ProjectCheck> {
         });
     }
     if root.join("Cargo.toml").is_file() {
-        return Some(ProjectCheck::new(&["cargo", "test"], String::new()));
+        // Without this, cargo stops at the first part of a project that fails, and the tests of
+        // the other parts are never run.
+        return Some(ProjectCheck::new(
+            &["cargo", "test", "--no-fail-fast"],
+            String::new(),
+        ));
     }
     if let Some(text) = read("package.json") {
         let script = serde_json::from_str::<serde_json::Value>(&text)
@@ -745,6 +750,16 @@ fn toggle_locked(root: &Path, receipt: &mut Receipt, limit: u64) -> Result<Vec<S
     Ok(left)
 }
 
+/// Fewer tests fail, more pass, and no test went missing.
+fn fewer_fail(before: &Measured, after: &Measured) -> bool {
+    match (before.failed, after.failed, before.total(), after.total()) {
+        (Some(was), Some(now), Some(all), Some(all_now)) => {
+            now > 0 && now < was && all_now >= all && after.passed > before.passed
+        }
+        _ => false,
+    }
+}
+
 fn judge(
     has_tests: bool,
     before: Option<&Measured>,
@@ -778,6 +793,15 @@ fn judge(
         (Failed, Failed | TimedOut) if now < was => (
             Verdict::Broke,
             format!("It broke something. {was} tests passed before and {now} after."),
+        ),
+        // In a big project some tests often failed before the job began.
+        (Failed, Failed) if tests_changed.is_empty() && fewer_fail(before, after) => (
+            Verdict::StillFailing,
+            format!(
+                "Partly fixed. {} tests failed before and {} after. The check does not pass yet.",
+                before.failed.unwrap_or(0),
+                after.failed.unwrap_or(0)
+            ),
         ),
         (_, Failed | TimedOut) => said(
             Verdict::StillFailing,
@@ -1186,6 +1210,25 @@ mod tests {
             Verdict::StillFailing
         );
         assert_eq!(verdict(m(Passed, 3, 0), m(TimedOut, 0, 0)), Verdict::Broke);
+        // Some tests failed before the job began and still do.
+        let text = |a: Measured, changed: &[String]| {
+            judge(
+                true,
+                Some(&m(Failed, 9, 4)),
+                Some(&a),
+                &mut changed.to_vec(),
+            )
+        };
+        let (kind, said) = text(m(Failed, 10, 3), &[]);
+        assert_eq!(kind, Verdict::StillFailing);
+        assert!(said.starts_with("Partly fixed. 4 tests failed before and 3 after."));
+        for (after, changed) in [
+            (m(Failed, 9, 3), vec![]),
+            (m(Failed, 10, 4), vec![]),
+            (m(Failed, 10, 3), vec!["a test".to_string()]),
+        ] {
+            assert!(text(after, &changed).1.starts_with("Still failing."));
+        }
         assert_eq!(
             verdict(m(NoTests, 0, 0), m(NoTests, 0, 0)),
             Verdict::NotProven
@@ -1260,7 +1303,10 @@ mod tests {
             }
             find_check(d.path()).map(|c| c.label())
         };
-        assert_eq!(label(&[("Cargo.toml", "")]).unwrap(), "cargo test");
+        assert_eq!(
+            label(&[("Cargo.toml", "")]).unwrap(),
+            "cargo test --no-fail-fast"
+        );
         assert_eq!(label(&[("go.mod", "")]).unwrap(), "go test ./...");
         assert!(label(&[("test_a.py", "")])
             .unwrap()

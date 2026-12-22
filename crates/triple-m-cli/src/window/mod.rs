@@ -20,7 +20,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use triple_m_core::actions::Mutation;
-use triple_m_core::agent::{AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS};
+use triple_m_core::agent::{
+    default_change_steps, AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
+};
 use triple_m_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
 use triple_m_core::secrets::strip_controls;
 use triple_m_core::services::{service, SERVICES};
@@ -38,7 +40,6 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 /// The most lines of the conversation kept for the page.
 const MAX_LINES: usize = 400;
 const MAX_FOLDERS: usize = 500;
-const STEPS: usize = 20;
 /// It stops by itself when no page has asked for anything for this long.
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
@@ -556,7 +557,7 @@ fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient
         max_steps: if mode == Mode::Look {
             MAX_AGENT_STEPS
         } else {
-            STEPS
+            default_change_steps(client)
         },
         friendly: true,
         conversation,

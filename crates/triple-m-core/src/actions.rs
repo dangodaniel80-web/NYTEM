@@ -14,6 +14,7 @@
 //! This is a guard against mistakes. The sandbox is in `sandbox`. Without it, a command you allow runs with your own
 //! permissions and can do anything your account can, including things the list does not name.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -29,7 +30,7 @@ pub const MAX_READ_FILE_BYTES: u64 = 1_000_000;
 /// The most bytes of a file returned in one `read_file`.
 pub const READ_CHUNK_BYTES: usize = 3_000;
 /// The longest a command may run.
-pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// The most entries `list_files` returns.
 pub const MAX_LIST_ENTRIES: usize = 150;
 const MAX_COMMAND_PARTS: usize = 40;
@@ -39,11 +40,25 @@ const MAX_PART_BYTES: usize = 2_000;
 /// file contents. File contents are sent to the model.
 pub const LOOK_TOOLS: &[(&str, &str)] = &[
     ("search", "finds a text in the project's files and in their names, upper or lower case, and shows each place as path:line. The quickest way to find where something is. Input: the text, exactly as it stands in the code (no patterns). Optional extra field \"path\": a folder or file to search in."),
-    ("list_files", "lists files in the project (3 levels deep). Input: a folder path, or empty for the project root."),
-    ("read_file", "shows a file's text, 3,000 bytes at a time. Input: the path. Optional extra field \"start\": the line number to start from."),
+    ("list_files", "lists files in the project (3 levels deep). In a big project, large folders are shown with a count: list such a folder to see inside. Input: a folder path, or empty for the project root."),
+    ("read_file", "shows a file's text, one part at a time, and says where the next part starts. Input: the path. Optional extra field \"start\": the line number to start from."),
 ];
 
-const MAX_SEARCH_RESULTS: usize = 40;
+/// The most places `search` shows for a model with a small allowance.
+pub const MAX_SEARCH_RESULTS: usize = 40;
+/// The most places read before a search stops counting.
+const MAX_SEARCH_COUNT: usize = 5_000;
+/// How many places of one file are shown when there are too many to show all.
+const SEARCH_PER_FILE: usize = 3;
+/// Built or downloaded folders, which are not the project's own code.
+const SKIPPED_FOLDERS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+];
 const MAX_SEARCH_LINE: usize = 160;
 const MAX_SEARCH_FILES: usize = 20_000;
 
@@ -183,8 +198,14 @@ fn display(root: &Path, full: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// `list_files`: entries up to three levels down, skipping build output and protected names.
+/// `list_files`: the files and folders below `input`, three levels deep.
 pub fn list_files(root: &Path, input: &str) -> Result<String, String> {
+    list_files_up_to(root, input, MAX_LIST_ENTRIES)
+}
+
+/// `list_files` with room for `most` entries. The upper levels come first. A folder that does not
+/// fit is shown with a count, so one large folder cannot hide the rest of the project.
+pub fn list_files_up_to(root: &Path, input: &str, most: usize) -> Result<String, String> {
     let start = if input.trim().is_empty() || input.trim() == "." {
         root.to_path_buf()
     } else {
@@ -194,54 +215,81 @@ pub fn list_files(root: &Path, input: &str) -> Result<String, String> {
     if !meta.is_dir() {
         return Err("that path is not a folder.".to_string());
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut truncated = false;
-    walk(root, &start, 0, &mut out, &mut truncated);
+    let mut out = shown_entries(root, &start);
+    let mut stopped = out.len() > most;
+    out.truncate(most);
+    let mut folders: Vec<String> = out.iter().filter(|e| e.ends_with('/')).cloned().collect();
+    let mut notes: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for folder in folders {
+            let inside = shown_entries(root, &root.join(&folder));
+            if out.len() + inside.len() > most {
+                stopped = true;
+                notes.insert(folder, inside.len());
+                continue;
+            }
+            next.extend(inside.iter().filter(|e| e.ends_with('/')).cloned());
+            out.extend(inside);
+        }
+        folders = next;
+    }
     out.sort();
-    let mut text = if out.is_empty() {
-        "(empty)\n".to_string()
-    } else {
-        out.join("\n") + "\n"
-    };
-    if truncated {
-        text.push_str(&format!("[stopped at {MAX_LIST_ENTRIES} entries]\n"));
+    if out.is_empty() {
+        return Ok("(empty)\n".to_string());
+    }
+    let mut text = String::new();
+    for entry in &out {
+        text.push_str(entry);
+        if let Some(count) = notes.get(entry) {
+            text.push_str(&format!(" ({count} entries, not shown)"));
+        }
+        text.push('\n');
+    }
+    if stopped {
+        text.push_str(&format!(
+            "[stopped at {most} entries. List one folder to see more of it.]\n"
+        ));
     }
     Ok(text)
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, truncated: &mut bool) {
+/// What is directly in one folder, without protected names, links and downloaded or built files.
+fn shown_entries(root: &Path, dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_LIST_ENTRIES {
-            *truncated = true;
-            return;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_protected_name(&name) || name == "target" || name == "node_modules" {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let shown = display(root, &entry.path());
-        if meta.is_dir() {
-            out.push(format!("{shown}/"));
-            if depth < 2 {
-                walk(root, &entry.path(), depth + 1, out, truncated);
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_protected_name(&name) || SKIPPED_FOLDERS.contains(&name.as_str()) {
+                return None;
             }
-        } else {
-            out.push(shown);
-        }
-    }
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let shown = display(root, &entry.path());
+            Some(if meta.is_dir() {
+                format!("{shown}/")
+            } else {
+                shown
+            })
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// `search`: every line that holds `text`, whatever the case, below `within`.
 pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
+    search_up_to(root, text, within, MAX_SEARCH_RESULTS)
+}
+
+/// `search` that shows at most `most` places. When there are more, each file shows its first few,
+/// so one file that is full of the text cannot hide the others.
+pub fn search_up_to(root: &Path, text: &str, within: &str, most: usize) -> Result<String, String> {
     let wanted = text.trim().to_lowercase();
     if wanted.is_empty() {
         return Err("search needs the text to look for.".to_string());
@@ -253,30 +301,32 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
     if fs::symlink_metadata(&start).is_err() {
         return Err("there is nothing at that path.".to_string());
     }
-    let (mut files, mut found, mut more) = (Vec::new(), Vec::new(), false);
+    let mut files = Vec::new();
+    let mut by_file: Vec<(String, Vec<String>)> = Vec::new();
+    let mut total = 0;
     let mut complete = collect_searchable(&start, &mut files);
     files.sort();
-    'files: for file in &files {
+    for file in &files {
+        if total >= MAX_SEARCH_COUNT {
+            break;
+        }
         let shown = display(root, file);
+        let mut found = Vec::new();
         if shown.to_lowercase().contains(&wanted) {
             found.push(format!("{shown} (the file's name)"));
         }
-        let Ok(content) = fs::read(file) else {
-            complete = false;
-            continue;
-        };
-        let Ok(content) = String::from_utf8(content) else {
-            continue;
+        let content = match fs::read(file) {
+            Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+            Err(_) => {
+                complete = false;
+                String::new()
+            }
         };
         let content = crate::secrets::mask_private_key_bodies(&content);
         for (i, line) in content.lines().enumerate() {
             let Some(at) = line.to_lowercase().find(&wanted) else {
                 continue;
             };
-            if found.len() >= MAX_SEARCH_RESULTS {
-                more = true;
-                break 'files;
-            }
             // Of a very long line, show the part around the place.
             let before = line.char_indices().filter(|(byte, _)| *byte < at).count();
             let part: String = line
@@ -286,15 +336,38 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
                 .collect();
             found.push(format!("{shown}:{}: {}", i + 1, part.trim()));
         }
+        total += found.len();
+        if !found.is_empty() {
+            by_file.push((shown, found));
+        }
     }
-    let mut out = if found.is_empty() {
+    let per_file = if total > most { SEARCH_PER_FILE } else { most };
+    let (mut lines, mut files_shown) = (Vec::new(), 0);
+    for (name, found) in &by_file {
+        if lines.len() >= most {
+            break;
+        }
+        files_shown += 1;
+        let room = per_file.min(most - lines.len());
+        lines.extend(found.iter().take(room).cloned());
+        if found.len() > room {
+            lines.push(format!("{name}: {} more in this file", found.len() - room));
+        }
+    }
+    let mut out = if lines.is_empty() {
         "(not found)\n".to_string()
     } else {
-        found.join("\n") + "\n"
+        lines.join("\n") + "\n"
     };
-    if more {
+    if total > most {
+        let least = if total >= MAX_SEARCH_COUNT {
+            "at least "
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "[stopped at {MAX_SEARCH_RESULTS} places. Search for a longer text, or in one folder.]\n"
+            "[{least}{total} places in {} files; {files_shown} files are shown. Search for a longer text, or in one folder or file.]\n",
+            by_file.len()
         ));
     }
     if !complete {
@@ -308,14 +381,6 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
 /// The files that `search` looks in. Returns false when some were left out for their size or
 /// number.
 fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
-    const SKIP: &[&str] = &[
-        "target",
-        "node_modules",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".next",
-    ];
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -336,7 +401,7 @@ fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
     let mut complete = true;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !is_protected_name(&name) && !SKIP.contains(&name.as_str()) {
+        if !is_protected_name(&name) && !SKIPPED_FOLDERS.contains(&name.as_str()) {
             complete &= collect_searchable(&entry.path(), files);
         }
     }
@@ -345,6 +410,16 @@ fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
 
 /// `read_file`: up to `READ_CHUNK_BYTES` of a text file, from line `start` (default 1).
 pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, String> {
+    read_file_up_to(root, input, start, READ_CHUNK_BYTES)
+}
+
+/// `read_file` that shows at most `most` bytes at a time.
+pub fn read_file_up_to(
+    root: &Path,
+    input: &str,
+    start: usize,
+    most: usize,
+) -> Result<String, String> {
     let full = confine(root, input)?;
     let meta = fs::symlink_metadata(&full).map_err(|e| format!("cannot read that file: {e}"))?;
     if !meta.is_file() {
@@ -363,10 +438,10 @@ pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, Strin
     let mut out = String::new();
     let mut next_line = first;
     for (i, line) in text.lines().enumerate().skip(first - 1) {
-        if out.len() + line.len() + 1 > READ_CHUNK_BYTES {
+        if out.len() + line.len() + 1 > most {
             if out.is_empty() {
                 // A single very long line: show the start of it.
-                let mut end = READ_CHUNK_BYTES.min(line.len());
+                let mut end = most.min(line.len());
                 while !line.is_char_boundary(end) {
                     end -= 1;
                 }
@@ -1145,11 +1220,37 @@ mod tests {
         fs::write(d.path().join("a.txt"), "word\n".repeat(100)).unwrap();
         assert!(search(d.path(), "word", "")
             .unwrap()
-            .contains("[stopped at"));
+            .contains("[100 places in 1 files; 1 files are shown."));
         let long = format!("{}needle{}", "é".repeat(5000), "x".repeat(5000));
         fs::write(d.path().join("b.txt"), long).unwrap();
         let out = search(d.path(), "needle", "b.txt").unwrap();
         assert!(out.contains("needle") && out.len() < 600, "{out}");
+    }
+
+    #[test]
+    fn one_big_file_or_folder_does_not_hide_the_rest_of_a_big_project() {
+        let d = dir();
+        fs::create_dir_all(d.path().join("a/many")).unwrap();
+        fs::create_dir_all(d.path().join("z/src")).unwrap();
+        for i in 0..300 {
+            fs::write(d.path().join(format!("a/many/{i}.txt")), "x\n").unwrap();
+        }
+        fs::write(d.path().join("a/full.rs"), "price\n".repeat(500)).unwrap();
+        fs::write(d.path().join("z/src/shop.rs"), "fn price() {}\n").unwrap();
+        let list = list_files(d.path(), "").unwrap();
+        assert!(list.contains("a/many/ (300 entries, not shown)"), "{list}");
+        assert!(list.contains("z/src/shop.rs"), "{list}");
+        assert!(list_files_up_to(d.path(), "", 400)
+            .unwrap()
+            .contains("a/many/7.txt"));
+        assert!(list_files(d.path(), "a/many").unwrap().lines().count() <= MAX_LIST_ENTRIES + 1);
+        let found = search(d.path(), "price", "").unwrap();
+        assert!(
+            found.contains("a/full.rs: 497 more in this file"),
+            "{found}"
+        );
+        assert!(found.contains("z/src/shop.rs:1:"), "{found}");
+        assert!(found.contains("[501 places in 2 files; 2 files are shown."));
     }
 
     #[test]

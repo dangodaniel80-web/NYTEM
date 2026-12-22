@@ -16,7 +16,7 @@ use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{
-    AgentConfig, AgentEvent, DEFAULT_CHANGE_STEPS, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
+    default_change_steps, AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
     MAX_CHANGE_STEPS,
 };
 use triple_m_core::client_from_settings;
@@ -829,7 +829,7 @@ pub fn run(root: PathBuf) -> Result<()> {
         Ok("read") => Mode::Read,
         _ => Mode::Auto,
     };
-    let mut steps = DEFAULT_CHANGE_STEPS;
+    let mut steps = default_change_steps(client.as_ref());
     let mut history: Vec<(String, String)> = Vec::new();
     let ctl = Control::install();
     banner(&root, mode, steps);
@@ -951,7 +951,13 @@ pub fn run(root: PathBuf) -> Result<()> {
                     }
                     match crate::setup::choose_model(name.as_deref(), "/") {
                         Ok(true) => match client_from_settings(|key| std::env::var(key).ok()) {
-                            Ok(new) => client = new,
+                            Ok(new) => {
+                                // A number that the person chose stays.
+                                if steps == default_change_steps(client.as_ref()) {
+                                    steps = default_change_steps(new.as_ref());
+                                }
+                                client = new;
+                            }
                             Err(e) => say(&e.to_string(), red),
                         },
                         Ok(false) => {}
