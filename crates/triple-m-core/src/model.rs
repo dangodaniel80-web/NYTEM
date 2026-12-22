@@ -615,6 +615,11 @@ fn post(
 /// Checks a Groq key by asking Groq for its model list, which uses none of the free token
 /// allowance. Returns a plain sentence on failure. The key is only sent to Groq.
 pub fn check_groq_key(key: &str) -> Result<(), String> {
+    check_groq(key, None)
+}
+
+/// The same, and whether Groq offers this model to the key.
+pub fn check_groq(key: &str, model: Option<&str>) -> Result<(), String> {
     let url = "https://api.groq.com/openai/v1/models";
     let client = agent(url).map_err(|e| e.to_string())?;
     let response = client
@@ -623,7 +628,16 @@ pub fn check_groq_key(key: &str) -> Result<(), String> {
         .call()
         .map_err(|e| format!("could not reach Groq: {e}"))?;
     match response.status().as_u16() {
-        200 => Ok(()),
+        200 => {
+            let Some(model) = model else { return Ok(()) };
+            let list = response.into_body().read_to_string();
+            let list = list.map_err(|e| format!("could not reach Groq: {e}"))?;
+            if crate::services::lists_model(&list, model) {
+                Ok(())
+            } else {
+                Err(format!("Groq does not offer a model called '{model}'."))
+            }
+        }
         401 | 403 => Err(
             "Groq did not accept this key. Copy it again from https://console.groq.com."
                 .to_string(),

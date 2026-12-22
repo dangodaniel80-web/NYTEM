@@ -119,7 +119,7 @@ No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#us
 
 ## Models
 
-triple-m starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `triple-m model`.
+triple-m starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `triple-m model`, and pick a service and a model with the arrow keys.
 
 | Name | Model | Cost | Where your code goes |
 |---|---|---|---|

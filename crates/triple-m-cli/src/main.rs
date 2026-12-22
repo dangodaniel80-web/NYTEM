@@ -2,6 +2,7 @@
 
 mod chat;
 mod last;
+mod pick;
 mod setup;
 mod window;
 

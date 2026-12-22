@@ -823,12 +823,13 @@ async fn choose_model(State(app): State<Shared>, Json(body): Json<NewModel>) -> 
     }
     let saved = tokio::task::spawn_blocking(move || {
         let key = key_name.map(|_| key.as_str());
-        crate::setup::check_and_save(service, key)
+        crate::setup::check_and_save(service, key, &[])
     })
     .await;
     match saved {
         Ok(Ok(settings)) => {
-            app.lock().settings.extend(settings);
+            let set = settings.into_iter().filter_map(|(n, v)| Some((n, v?)));
+            app.lock().settings.extend(set);
             Json(json!({})).into_response()
         }
         Ok(Err(message)) => refuse(StatusCode::BAD_REQUEST, &plain_reason(&message)),
