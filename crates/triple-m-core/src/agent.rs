@@ -866,7 +866,13 @@ pub fn run_agent_with(
         unverified: false,
         verify_asked: false,
     };
-    let mut provider_now = client.provider().to_string();
+    let who = || {
+        (
+            client.provider().to_string(),
+            client.model_name().to_string(),
+        )
+    };
+    let mut provider_now = who();
     // Unusable replies in a row. Two in a row mean the model is too weak for this job, so a
     // stronger one is tried if there is one.
     let mut bad_streak = 0usize;
@@ -895,11 +901,14 @@ pub fn run_agent_with(
         calls += 1;
         on_event(&AgentEvent::Thinking { number });
         let reply_result = call_model(client, &request, config, on_event);
-        if client.provider() != provider_now {
-            let to = client.provider().to_string();
+        let now = who();
+        if now != provider_now {
+            // Two models of one service, such as Groq's, are told apart by their own names.
+            let same = now.0 == provider_now.0;
+            let before = std::mem::replace(&mut provider_now, now.clone());
             on_event(&AgentEvent::ProviderChanged {
-                from: std::mem::replace(&mut provider_now, to.clone()),
-                to,
+                from: if same { before.1 } else { before.0 },
+                to: if same { now.1 } else { now.0 },
             });
         }
         let reply = match reply_result {
@@ -2163,6 +2172,37 @@ mod tests {
         assert!(outcome
             .report
             .starts_with("Checked by Triple M: no file was edited"));
+    }
+
+    #[test]
+    fn a_switch_between_two_models_of_one_service_names_the_models() {
+        struct Same(Weak);
+        impl ModelClient for Same {
+            fn provider(&self) -> &str {
+                "groq"
+            }
+            fn model_name(&self) -> &str {
+                self.0.provider()
+            }
+            fn complete(&self, request: &ChatRequest) -> Result<String, CoreError> {
+                self.0.complete(request)
+            }
+            fn escalate(&self) -> bool {
+                self.0.escalate()
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let client = Same(Weak {
+            escalated: false.into(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let mut seen = Vec::new();
+        run_agent(d.path(), "go", &client, &fast(), &mut |e| {
+            if let AgentEvent::ProviderChanged { from, to } = e {
+                seen.push((from.clone(), to.clone()));
+            }
+        });
+        assert_eq!(seen, vec![("weak".to_string(), "strong".to_string())]);
     }
 
     #[test]

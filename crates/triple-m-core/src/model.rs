@@ -177,6 +177,24 @@ pub(crate) fn send_with_busy_retry(
     unreachable!()
 }
 
+/// GPT-OSS models sometimes write their whole answer at the end of the hidden reasoning and leave
+/// the reply empty. This finds that answer: one JSON object with an "action", as the last thing
+/// there. A plan that only mentions an action, with text after it, is not an answer.
+fn action_in_reasoning(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let message = value.pointer("/choices/0/message")?;
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    if !content.trim().is_empty() {
+        return None;
+    }
+    let reasoning = message.get("reasoning")?.as_str()?.trim();
+    reasoning.match_indices('{').find_map(|(at, _)| {
+        let answer: Value = serde_json::from_str(&reasoning[at..]).ok()?;
+        answer.get("action")?.as_str()?;
+        Some(reasoning[at..].to_string())
+    })
+}
+
 /// Parses an OpenAI-style reply and rejects empty/whitespace-only completions.
 pub(crate) fn parse_non_empty_openai_reply(
     provider: &str,
@@ -218,13 +236,14 @@ fn groq_chat_with(
     mut send: impl FnMut(&Value) -> Result<(u16, String), CoreError>,
 ) -> Result<String, CoreError> {
     let mut body = openai_body(model, request);
-    if json_mode {
-        body["response_format"] = json!({"type": "json_object"});
+    let gpt_oss = model.starts_with("openai/gpt-oss");
+    if json_mode && gpt_oss {
         // Agent steps are short decisions: a long hidden "thinking" pass can use up the
-        // whole answer and leave it empty.
-        if model.starts_with("openai/gpt-oss") {
-            body["reasoning_effort"] = json!("low");
-        }
+        // whole answer and leave it empty. JSON mode is left out, because in real use it refused
+        // most of these models' answers, and each refusal costs one of the day's free requests.
+        body["reasoning_effort"] = json!("low");
+    } else if json_mode {
+        body["response_format"] = json!({"type": "json_object"});
     }
     let (mut status, mut text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && text.contains("json_validate_failed") {
@@ -244,6 +263,11 @@ fn groq_chat_with(
             provider: "groq".into(),
             message: groq_error_message(status, &text),
         });
+    }
+    if json_mode {
+        if let Some(action) = action_in_reasoning(&text) {
+            return Ok(action);
+        }
     }
     parse_non_empty_openai_reply(
         "groq",
@@ -569,6 +593,8 @@ pub struct FallbackClient {
     local: Box<dyn ModelClient>,
     cloud: Option<Box<dyn ModelClient>>,
     on_cloud: std::sync::atomic::AtomicBool,
+    /// A stronger model that only makes the plan, while the main one does the steps.
+    planner: Option<Box<dyn ModelClient>>,
 }
 
 impl FallbackClient {
@@ -577,7 +603,13 @@ impl FallbackClient {
             local,
             cloud,
             on_cloud: std::sync::atomic::AtomicBool::new(false),
+            planner: None,
         }
+    }
+
+    pub fn with_planner(mut self, planner: Option<Box<dyn ModelClient>>) -> Self {
+        self.planner = planner;
+        self
     }
 
     fn current(&self) -> &dyn ModelClient {
@@ -665,12 +697,19 @@ impl ModelClient for FallbackClient {
     }
 
     fn planner(&self) -> Option<&str> {
-        self.current().planner()
+        let on_cloud = self.on_cloud.load(std::sync::atomic::Ordering::SeqCst);
+        match &self.planner {
+            Some(planner) if !on_cloud => Some(planner.model_name()),
+            _ => self.current().planner(),
+        }
     }
 
     fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
         // Not worth changing models for: the work goes on without a plan.
-        self.current().plan(request)
+        match &self.planner {
+            Some(planner) => planner.complete(request),
+            None => self.current().plan(request),
+        }
     }
 
     fn escalate(&self) -> bool {
@@ -791,6 +830,16 @@ pub fn client_from_settings(
             .map(|m| m.trim().to_string())
             .unwrap_or_else(|| by_power.to_string()))
     };
+    // With no choice of your own, the biggest free Groq model plans and the default one works. Each
+    // has its own daily limit. Someone who names a model or a power level gets just that.
+    let normal =
+        get("GROQ_MODEL").is_none() && groq_model().ok().as_deref() == Some(DEFAULT_GROQ_MODEL);
+    let second = || {
+        make_groq(&get, BACKUP_GROQ_MODEL)
+            .ok()
+            .filter(|_| normal)
+            .map(|g| Box::new(g) as Box<dyn ModelClient>)
+    };
     match provider.as_str() {
         "auto" => {
             let primary: Box<dyn ModelClient> = match groq_model().and_then(|m| make_groq(&get, &m)) {
@@ -823,9 +872,16 @@ pub fn client_from_settings(
                         .map(|g| Box::new(g) as Box<dyn ModelClient>)
                 }
             };
-            Ok(Box::new(FallbackClient::new(primary, backup)))
+            Ok(Box::new(
+                FallbackClient::new(primary, backup).with_planner(second()),
+            ))
         }
-        "groq" => Ok(Box::new(make_groq(&get, &groq_model()?)?)),
+        "groq" => {
+            let main = Box::new(make_groq(&get, &groq_model()?)?);
+            Ok(Box::new(
+                FallbackClient::new(main, None).with_planner(second()),
+            ))
+        }
         "gemini" => Ok(Box::new(make_gemini(&get)?)),
         "anthropic" => Err(CoreError::Setting(
             "Anthropic is disabled in this build. Use TRIPLE_M_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
@@ -1474,5 +1530,62 @@ mod tests {
         let err = broken_backup.complete(&ask()).unwrap_err().to_string();
         assert!(err.contains("did not accept the key"), "{err}");
         assert_eq!(broken_backup.provider(), "a");
+    }
+
+    #[test]
+    fn an_answer_left_in_the_reasoning_is_found() {
+        // The shape GPT-OSS 120B returned on Groq: an empty reply, and the answer in "reasoning".
+        let reply = |content: &str, reasoning: &str| {
+            json!({"choices": [{"message": {"content": content, "reasoning": reasoning}}]})
+                .to_string()
+        };
+        let ask = |body: String| {
+            groq_chat_with(
+                BACKUP_GROQ_MODEL,
+                &request(),
+                true,
+                std::time::Duration::ZERO,
+                |sent| {
+                    assert!(sent.get("response_format").is_none());
+                    assert_eq!(sent["reasoning_effort"], "low");
+                    Ok((200, body.clone()))
+                },
+            )
+        };
+        let action = r#"{"action":"read_file","input":"{a}.txt"}"#;
+        let found = ask(reply("", &format!("We need {{x}} first.{action}")));
+        assert_eq!(found.unwrap(), action);
+        assert_eq!(ask(reply("answer", action)).unwrap(), "answer");
+        for not_an_answer in [
+            "Just thinking.",
+            r#"Maybe {"action":"x"} or not."#,
+            r#"{"a":1}"#,
+        ] {
+            assert!(ask(reply("", not_an_answer)).is_err(), "{not_an_answer}");
+        }
+    }
+
+    #[test]
+    fn the_biggest_free_groq_model_plans_unless_a_model_was_chosen() {
+        let planner = |more: &[(&'static str, &'static str)]| {
+            let mut all = vec![("GROQ_API_KEY", "k")];
+            all.extend_from_slice(more);
+            let client = client_from_settings(env(&all)).unwrap();
+            client.planner().map(str::to_string)
+        };
+        let big = Some(BACKUP_GROQ_MODEL.to_string());
+        assert_eq!(planner(&[]), big);
+        assert_eq!(planner(&[("TRIPLE_M_PROVIDER", "groq")]), big);
+        // A plan never goes to Google just because a Gemini key is there.
+        let gemini = [("GEMINI_API_KEY", "g"), ("GEMINI_MODEL", "m")];
+        assert_eq!(planner(&gemini), big);
+        for chosen in [
+            ("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+            ("TRIPLE_M_POWER", "high"),
+            ("TRIPLE_M_POWER", "low"),
+        ] {
+            assert_eq!(planner(&[chosen]), None, "{chosen:?}");
+            assert_eq!(planner(&[("TRIPLE_M_PROVIDER", "groq"), chosen]), None);
+        }
     }
 }
