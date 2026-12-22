@@ -949,7 +949,11 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                 on_event(&AgentEvent::Decided {
                     number,
                     tool: crate::secrets::strip_controls(&name),
-                    input: crate::secrets::strip_controls(&input),
+                    input: crate::secrets::strip_controls(&if input.is_empty() {
+                        short_args(&args)
+                    } else {
+                        input.clone()
+                    }),
                     reason: crate::secrets::strip_controls(&reason),
                 });
                 let needs_git = GIT_TOOLS.contains(&name.as_str()) && !git;

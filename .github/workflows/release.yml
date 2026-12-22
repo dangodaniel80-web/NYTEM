@@ -36,6 +36,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Publishing a release on the website also pushes the tag, so it may be there already.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "triple-m $TAG" \
             --notes "Download the file for your system, unpack it, and run the installer inside. No Rust or other tools needed. See the README for the two-minute setup."
 

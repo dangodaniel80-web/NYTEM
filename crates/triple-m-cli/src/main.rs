@@ -2,6 +2,7 @@
 
 mod chat;
 mod setup;
+mod window;
 
 use std::path::{Path, PathBuf};
 
@@ -11,10 +12,11 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::time::Duration;
 use triple_m_core::agent::{
-    run_agent_with, AgentConfig, AgentEvent, DEFAULT_GOAL, MAX_AGENT_STEPS, MAX_CHANGE_STEPS, TOOLS,
+    AgentConfig, AgentEvent, DEFAULT_GOAL, MAX_AGENT_STEPS, MAX_CHANGE_STEPS, TOOLS,
 };
 use triple_m_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
 use triple_m_core::deps::{self, HttpRegistry, RECENT_DAYS};
+use triple_m_core::proof::{run_proven, ProvenOutcome};
 use triple_m_core::rules::{self, RULES_FILE};
 use triple_m_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
 
@@ -66,6 +68,17 @@ enum Command {
         /// The project the agent works on.
         #[arg(long, default_value = ".")]
         root: PathBuf,
+    },
+
+    /// Open Triple M in your browser: the same agent with buttons instead of commands. It runs on
+    /// this computer only, and asks before each change.
+    Window {
+        /// The project the agent works on. Leave it out to choose a folder in the window.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print the link instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
     },
 
     /// List the registered capabilities and the problem backlog.
@@ -201,6 +214,7 @@ fn main() -> Result<()> {
     });
     match command {
         Command::Chat { root } => chat::run(root),
+        Command::Window { root, no_open } => window::run(root, !no_open),
         Command::Mcp { root } => run_mcp(root),
         Command::Setup => setup::run_setup(),
         Command::Doctor => setup::run_doctor(),
@@ -755,7 +769,7 @@ fn run_agent_command(
         max_steps: steps_limit,
         ..AgentConfig::default()
     };
-    let outcome = run_agent_with(
+    let ProvenOutcome { outcome, receipt } = run_proven(
         root,
         goal,
         client.as_ref(),
@@ -765,7 +779,7 @@ fn run_agent_command(
     );
 
     println!();
-    println!("Report:");
+    println!("What the agent says:");
     println!(
         "{}",
         triple_m_core::secrets::strip_controls(outcome.report.trim())
@@ -780,7 +794,13 @@ fn run_agent_command(
     if changes {
         println!("{} change(s) made.", outcome.changes);
     }
-    if let Some(id) = &outcome.snapshot {
+    if let Some(receipt) = &receipt {
+        println!();
+        print!("{}", receipt.render());
+        println!();
+    }
+    let put_back = receipt.as_ref().is_some_and(|r| r.put_back);
+    if let Some(id) = outcome.snapshot.as_ref().filter(|_| !put_back) {
         println!(
             "To go back: triple-m restore {id} --root {} (add --yes to apply). Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran are left alone, and nothing outside the project can be undone.",
             root.display()
