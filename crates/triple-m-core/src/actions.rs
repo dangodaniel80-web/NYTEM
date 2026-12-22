@@ -14,6 +14,7 @@
 //! This is a guard against mistakes. The sandbox is in `sandbox`. Without it, a command you allow runs with your own
 //! permissions and can do anything your account can, including things the list does not name.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -29,7 +30,7 @@ pub const MAX_READ_FILE_BYTES: u64 = 1_000_000;
 /// The most bytes of a file returned in one `read_file`.
 pub const READ_CHUNK_BYTES: usize = 3_000;
 /// The longest a command may run.
-pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// The most entries `list_files` returns.
 pub const MAX_LIST_ENTRIES: usize = 150;
 const MAX_COMMAND_PARTS: usize = 40;
@@ -39,11 +40,25 @@ const MAX_PART_BYTES: usize = 2_000;
 /// file contents. File contents are sent to the model.
 pub const LOOK_TOOLS: &[(&str, &str)] = &[
     ("search", "finds a text in the project's files and in their names, upper or lower case, and shows each place as path:line. The quickest way to find where something is. Input: the text, exactly as it stands in the code (no patterns). Optional extra field \"path\": a folder or file to search in."),
-    ("list_files", "lists files in the project (3 levels deep). Input: a folder path, or empty for the project root."),
-    ("read_file", "shows a file's text, 3,000 bytes at a time. Input: the path. Optional extra field \"start\": the line number to start from."),
+    ("list_files", "lists files in the project (3 levels deep). In a big project, large folders are shown with a count: list such a folder to see inside. Input: a folder path, or empty for the project root."),
+    ("read_file", "shows a file's text, one part at a time, and says where the next part starts. Input: the path. Optional extra field \"start\": the line number to start from."),
 ];
 
-const MAX_SEARCH_RESULTS: usize = 40;
+/// The most places `search` shows for a model with a small allowance.
+pub const MAX_SEARCH_RESULTS: usize = 40;
+/// The most places read before a search stops counting.
+const MAX_SEARCH_COUNT: usize = 5_000;
+/// How many places of one file are shown when there are too many to show all.
+const SEARCH_PER_FILE: usize = 3;
+/// Built or downloaded folders, which are not the project's own code.
+const SKIPPED_FOLDERS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+];
 const MAX_SEARCH_LINE: usize = 160;
 const MAX_SEARCH_FILES: usize = 20_000;
 
@@ -51,6 +66,7 @@ const MAX_SEARCH_FILES: usize = 20_000;
 pub const CHANGE_TOOLS: &[(&str, &str)] = &[
     ("write_file", "creates or overwrites a file. Fields: \"path\" and \"content\" (the whole new file)."),
     ("replace_text", "changes part of a file. Fields: \"path\", \"old\" (text that appears exactly once in the file) and \"new\". Use whole lines, with the spaces at the start of each."),
+    ("insert_text", "adds new lines to a file and changes nothing else. Fields: \"path\", \"new\" (the lines to add) and \"line\": the number of the line they go in front of, or \"end\" for after the last line."),
     ("delete_path", "deletes a file or a folder. Field: \"path\"."),
     ("run_command", "runs one program with no shell, in the project folder. Also how you install: for example [\"cargo\", \"add\", \"serde\"] or [\"npm\", \"install\", \"left-pad\"]. Field: \"command\", a list of strings: the program, then its arguments."),
 ];
@@ -183,8 +199,14 @@ fn display(root: &Path, full: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// `list_files`: entries up to three levels down, skipping build output and protected names.
+/// `list_files`: the files and folders below `input`, three levels deep.
 pub fn list_files(root: &Path, input: &str) -> Result<String, String> {
+    list_files_up_to(root, input, MAX_LIST_ENTRIES)
+}
+
+/// `list_files` with room for `most` entries. The upper levels come first. A folder that does not
+/// fit is shown with a count, so one large folder cannot hide the rest of the project.
+pub fn list_files_up_to(root: &Path, input: &str, most: usize) -> Result<String, String> {
     let start = if input.trim().is_empty() || input.trim() == "." {
         root.to_path_buf()
     } else {
@@ -194,54 +216,81 @@ pub fn list_files(root: &Path, input: &str) -> Result<String, String> {
     if !meta.is_dir() {
         return Err("that path is not a folder.".to_string());
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut truncated = false;
-    walk(root, &start, 0, &mut out, &mut truncated);
+    let mut out = shown_entries(root, &start);
+    let mut stopped = out.len() > most;
+    out.truncate(most);
+    let mut folders: Vec<String> = out.iter().filter(|e| e.ends_with('/')).cloned().collect();
+    let mut notes: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for folder in folders {
+            let inside = shown_entries(root, &root.join(&folder));
+            if out.len() + inside.len() > most {
+                stopped = true;
+                notes.insert(folder, inside.len());
+                continue;
+            }
+            next.extend(inside.iter().filter(|e| e.ends_with('/')).cloned());
+            out.extend(inside);
+        }
+        folders = next;
+    }
     out.sort();
-    let mut text = if out.is_empty() {
-        "(empty)\n".to_string()
-    } else {
-        out.join("\n") + "\n"
-    };
-    if truncated {
-        text.push_str(&format!("[stopped at {MAX_LIST_ENTRIES} entries]\n"));
+    if out.is_empty() {
+        return Ok("(empty)\n".to_string());
+    }
+    let mut text = String::new();
+    for entry in &out {
+        text.push_str(entry);
+        if let Some(count) = notes.get(entry) {
+            text.push_str(&format!(" ({count} entries, not shown)"));
+        }
+        text.push('\n');
+    }
+    if stopped {
+        text.push_str(&format!(
+            "[stopped at {most} entries. List one folder to see more of it.]\n"
+        ));
     }
     Ok(text)
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>, truncated: &mut bool) {
+/// What is directly in one folder, without protected names, links and downloaded or built files.
+fn shown_entries(root: &Path, dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_LIST_ENTRIES {
-            *truncated = true;
-            return;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_protected_name(&name) || name == "target" || name == "node_modules" {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let shown = display(root, &entry.path());
-        if meta.is_dir() {
-            out.push(format!("{shown}/"));
-            if depth < 2 {
-                walk(root, &entry.path(), depth + 1, out, truncated);
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_protected_name(&name) || SKIPPED_FOLDERS.contains(&name.as_str()) {
+                return None;
             }
-        } else {
-            out.push(shown);
-        }
-    }
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let shown = display(root, &entry.path());
+            Some(if meta.is_dir() {
+                format!("{shown}/")
+            } else {
+                shown
+            })
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// `search`: every line that holds `text`, whatever the case, below `within`.
 pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
+    search_up_to(root, text, within, MAX_SEARCH_RESULTS)
+}
+
+/// `search` that shows at most `most` places. When there are more, each file shows its first few,
+/// so one file that is full of the text cannot hide the others.
+pub fn search_up_to(root: &Path, text: &str, within: &str, most: usize) -> Result<String, String> {
     let wanted = text.trim().to_lowercase();
     if wanted.is_empty() {
         return Err("search needs the text to look for.".to_string());
@@ -253,30 +302,32 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
     if fs::symlink_metadata(&start).is_err() {
         return Err("there is nothing at that path.".to_string());
     }
-    let (mut files, mut found, mut more) = (Vec::new(), Vec::new(), false);
+    let mut files = Vec::new();
+    let mut by_file: Vec<(String, Vec<String>)> = Vec::new();
+    let mut total = 0;
     let mut complete = collect_searchable(&start, &mut files);
     files.sort();
-    'files: for file in &files {
+    for file in &files {
+        if total >= MAX_SEARCH_COUNT {
+            break;
+        }
         let shown = display(root, file);
+        let mut found = Vec::new();
         if shown.to_lowercase().contains(&wanted) {
             found.push(format!("{shown} (the file's name)"));
         }
-        let Ok(content) = fs::read(file) else {
-            complete = false;
-            continue;
-        };
-        let Ok(content) = String::from_utf8(content) else {
-            continue;
+        let content = match fs::read(file) {
+            Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+            Err(_) => {
+                complete = false;
+                String::new()
+            }
         };
         let content = crate::secrets::mask_private_key_bodies(&content);
         for (i, line) in content.lines().enumerate() {
             let Some(at) = line.to_lowercase().find(&wanted) else {
                 continue;
             };
-            if found.len() >= MAX_SEARCH_RESULTS {
-                more = true;
-                break 'files;
-            }
             // Of a very long line, show the part around the place.
             let before = line.char_indices().filter(|(byte, _)| *byte < at).count();
             let part: String = line
@@ -286,15 +337,38 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
                 .collect();
             found.push(format!("{shown}:{}: {}", i + 1, part.trim()));
         }
+        total += found.len();
+        if !found.is_empty() {
+            by_file.push((shown, found));
+        }
     }
-    let mut out = if found.is_empty() {
+    let per_file = if total > most { SEARCH_PER_FILE } else { most };
+    let (mut lines, mut files_shown) = (Vec::new(), 0);
+    for (name, found) in &by_file {
+        if lines.len() >= most {
+            break;
+        }
+        files_shown += 1;
+        let room = per_file.min(most - lines.len());
+        lines.extend(found.iter().take(room).cloned());
+        if found.len() > room {
+            lines.push(format!("{name}: {} more in this file", found.len() - room));
+        }
+    }
+    let mut out = if lines.is_empty() {
         "(not found)\n".to_string()
     } else {
-        found.join("\n") + "\n"
+        lines.join("\n") + "\n"
     };
-    if more {
+    if total > most {
+        let least = if total >= MAX_SEARCH_COUNT {
+            "at least "
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "[stopped at {MAX_SEARCH_RESULTS} places. Search for a longer text, or in one folder.]\n"
+            "[{least}{total} places in {} files; {files_shown} files are shown. Search for a longer text, or in one folder or file.]\n",
+            by_file.len()
         ));
     }
     if !complete {
@@ -308,14 +382,6 @@ pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
 /// The files that `search` looks in. Returns false when some were left out for their size or
 /// number.
 fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
-    const SKIP: &[&str] = &[
-        "target",
-        "node_modules",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".next",
-    ];
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -336,7 +402,7 @@ fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
     let mut complete = true;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !is_protected_name(&name) && !SKIP.contains(&name.as_str()) {
+        if !is_protected_name(&name) && !SKIPPED_FOLDERS.contains(&name.as_str()) {
             complete &= collect_searchable(&entry.path(), files);
         }
     }
@@ -345,6 +411,16 @@ fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
 
 /// `read_file`: up to `READ_CHUNK_BYTES` of a text file, from line `start` (default 1).
 pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, String> {
+    read_file_up_to(root, input, start, READ_CHUNK_BYTES)
+}
+
+/// `read_file` that shows at most `most` bytes at a time.
+pub fn read_file_up_to(
+    root: &Path,
+    input: &str,
+    start: usize,
+    most: usize,
+) -> Result<String, String> {
     let full = confine(root, input)?;
     let meta = fs::symlink_metadata(&full).map_err(|e| format!("cannot read that file: {e}"))?;
     if !meta.is_file() {
@@ -363,10 +439,10 @@ pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, Strin
     let mut out = String::new();
     let mut next_line = first;
     for (i, line) in text.lines().enumerate().skip(first - 1) {
-        if out.len() + line.len() + 1 > READ_CHUNK_BYTES {
+        if out.len() + line.len() + 1 > most {
             if out.is_empty() {
                 // A single very long line: show the start of it.
-                let mut end = READ_CHUNK_BYTES.min(line.len());
+                let mut end = most.min(line.len());
                 while !line.is_char_boundary(end) {
                     end -= 1;
                 }
@@ -381,6 +457,9 @@ pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, Strin
         next_line = i + 2;
     }
     if next_line <= total {
+        if first == 1 && most > READ_CHUNK_BYTES {
+            out.push_str(&outline(&text, next_line));
+        }
         out.push_str(&format!(
             "[showing lines {first}-{}. The file has {total} lines. Use \"start\": {next_line} for more.]\n",
             next_line - 1
@@ -389,8 +468,89 @@ pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, Strin
         out.push_str(&format!(
             "[the file has {total} lines; nothing at line {first}.]\n"
         ));
+    } else if first > 1 {
+        out.push_str(&format!(
+            "[showing lines {first}-{total}. This is the end of the file.]\n"
+        ));
     }
     Ok(out)
+}
+
+/// The most bytes of an outline.
+const OUTLINE_BYTES: usize = 5_000;
+const OUTLINE_LINE: usize = 90;
+
+/// Whether a line begins a function, type or the like, in the common languages.
+fn begins_a_part(line: &str) -> bool {
+    const BEFORE: &[&str] = &[
+        "pub",
+        "pub(crate)",
+        "pub(super)",
+        "async",
+        "unsafe",
+        "export",
+        "default",
+        "public",
+        "private",
+        "protected",
+        "static",
+        "abstract",
+        "final",
+    ];
+    const KINDS: &[&str] = &[
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "mod",
+        "macro_rules!",
+        "def",
+        "class",
+        "function",
+        "interface",
+        "type",
+        "func",
+        "namespace",
+        "module",
+    ];
+    // `impl<T>` and `function*` are the same words with something attached.
+    let word = |w: &str| KINDS.contains(&w.split(['<', '*', '(']).next().unwrap_or(w));
+    let mut words = line.split_whitespace().skip_while(|w| BEFORE.contains(w));
+    let first = words.next().unwrap_or("");
+    // A constant is only of interest at the outer level.
+    word(first) || (first == "const" && !line.starts_with(char::is_whitespace))
+}
+
+/// The functions and types from line `from` on, each with its line number, so that a model can go
+/// straight to the right part of a long file. When that is too much, only the outer ones.
+fn outline(text: &str, from: usize) -> String {
+    let parts = |outer: bool| -> Vec<String> {
+        text.lines()
+            .enumerate()
+            .skip(from - 1)
+            .filter(|(_, l)| begins_a_part(l) && !(outer && l.starts_with(char::is_whitespace)))
+            .map(|(i, l)| {
+                let l: String = l.trim_end().chars().take(OUTLINE_LINE).collect();
+                format!("{}: {l}\n", i + 1)
+            })
+            .collect()
+    };
+    let size = |list: &[String]| list.iter().map(String::len).sum::<usize>();
+    let mut list = parts(false);
+    if size(&list) > OUTLINE_BYTES {
+        list = parts(true);
+    }
+    while size(&list) > OUTLINE_BYTES {
+        list.pop();
+    }
+    if list.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[further down in this file, by line number:]\n{}",
+        list.concat()
+    )
 }
 
 fn text_field(args: &Value, key: &str) -> Option<String> {
@@ -925,7 +1085,7 @@ pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
                 0 => Err(match close_lines(&text, old) {
                     Some(lines) => format!("the \"old\" text was not found, because its spaces are not the same as in the file. The file has exactly this:\n{lines}"),
                     None if text.len() <= SHOWN_BYTES => format!("the \"old\" text was not found. Copy it exactly, including spaces and comments. The file is now:\n{text}"),
-                    None => "the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string(),
+                    None => closest_lines(&text, old).unwrap_or_else(|| "the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string()),
                 }),
                 n => Err(format!(
                     "the \"old\" text appears {n} times; include more surrounding text so it appears exactly once."
@@ -975,6 +1135,103 @@ pub fn with_real_line_breaks(root: &Path, mutation: Mutation) -> Mutation {
         path: path.clone(),
         old: meant,
         new: real(new),
+    }
+}
+
+/// Where most lines of `old` stand in the file, with the lines around it, for an edit that has
+/// some of the lines wrong. Without this a model can send the same wrong text again and again.
+fn closest_lines(text: &str, old: &str) -> Option<String> {
+    // Whole keys are hidden first: a part of one would not be known for what it is.
+    let text = crate::secrets::mask_private_key_bodies(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let want: Vec<&str> = old.lines().map(str::trim).take(200).collect();
+    // Each line that is found votes for the place where the whole text would begin.
+    let mut votes = std::collections::BTreeMap::<isize, usize>::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        for (j, wanted) in want.iter().enumerate() {
+            // A line such as `}` is everywhere and says little.
+            if line == *wanted && !line.is_empty() {
+                let weight = if line.len() > 3 { 10 } else { 1 };
+                *votes.entry(i as isize - j as isize).or_default() += weight;
+            }
+        }
+    }
+    let (start, best) = votes.into_iter().max_by_key(|(at, n)| (*n, -at))?;
+    if best < 10 {
+        return None;
+    }
+    let from = start.saturating_sub(3).max(0) as usize;
+    let to = (start + want.len() as isize + 4).max(1) as usize;
+    let to = to.min(lines.len()).min(from + SHOWN_LINES);
+    Some(format!(
+        "the \"old\" text was not found. The closest place is lines {}-{to}, which are exactly this:\n{}",
+        from + 1,
+        lines[from..to].join("\n")
+    ))
+}
+
+/// Turns "add these lines at line N" into a change of an exact text, so that the question to the
+/// person, the checks and the undo are the same as for any other edit.
+pub fn insertion(root: &Path, args: &Value, input: &str) -> Result<Mutation, String> {
+    let path = text_field(args, "path").unwrap_or_else(|| input.to_string());
+    let new = ["new", "text", "content"]
+        .iter()
+        .find_map(|k| text_field(args, k))
+        .filter(|n| !n.is_empty());
+    let (false, Some(mut new)) = (path.trim().is_empty(), new) else {
+        return Err("insert_text needs \"path\", \"new\" and \"line\".".to_string());
+    };
+    if new.len() > MAX_WRITE_BYTES {
+        return Err(format!("the new text is over {MAX_WRITE_BYTES} bytes."));
+    }
+    let text = read_text(&confine(root, &path)?)?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let line = match args.get("line") {
+        Some(Value::String(t)) if t.trim() == "end" => lines.len() + 1,
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str()?.trim().parse().ok())
+            .ok_or("\"line\" must be a line number or \"end\".")? as usize,
+        None => return Err("insert_text needs a \"line\": a number, or \"end\".".to_string()),
+    };
+    if line == 0 || line > lines.len() + 1 {
+        return Err(format!("the file has {} lines.", lines.len()));
+    }
+    if text.contains("\r\n") && !new.contains("\r\n") {
+        new = new.replace('\n', "\r\n");
+    }
+    if !new.ends_with('\n') {
+        new.push_str(if text.contains("\r\n") { "\r\n" } else { "\n" });
+    }
+    if lines.is_empty() {
+        return Ok(Mutation::Write { path, content: new });
+    }
+    // The text around the place, as short as it can be while it is there only once.
+    let mut size = 1;
+    loop {
+        let (from, to) = if line > lines.len() {
+            (lines.len().saturating_sub(size), lines.len())
+        } else {
+            let to = (line - 1 + size).min(lines.len());
+            (to.saturating_sub(size).min(line - 1), to)
+        };
+        let old = lines[from..to].concat();
+        if text.matches(old.as_str()).count() == 1 || size >= lines.len() {
+            let before = lines[from..(line - 1).min(to)].concat();
+            let gap = if before.is_empty() || before.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let after = lines[(line - 1).min(to)..to].concat();
+            return Ok(Mutation::Replace {
+                path,
+                old,
+                new: format!("{before}{gap}{new}{after}"),
+            });
+        }
+        size *= 2;
     }
 }
 
@@ -1109,6 +1366,81 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn lines_are_added_where_asked_and_nothing_else_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let add = |before: &str, line: Value, new: &str| {
+            fs::write(d.path().join("a.txt"), before).unwrap();
+            let args = json!({"path": "a.txt", "line": line, "new": new});
+            let change = insertion(d.path(), &args, "")?;
+            apply(d.path(), &change)?;
+            Ok::<_, String>(fs::read_to_string(d.path().join("a.txt")).unwrap())
+        };
+        assert_eq!(add("a\nb\n", json!(1), "x").unwrap(), "x\na\nb\n");
+        assert_eq!(add("a\nb\n", json!("2"), "x\n").unwrap(), "a\nx\nb\n");
+        assert_eq!(add("a\nb", json!("end"), "x").unwrap(), "a\nb\nx\n");
+        assert_eq!(add("", json!("end"), "x").unwrap(), "x\n");
+        assert_eq!(add("a\r\nb\r\n", json!(2), "x").unwrap(), "a\r\nx\r\nb\r\n");
+        // The same lines many times: it still lands in the right place.
+        for n in 1..=9 {
+            let mut want = vec!["}"; 8];
+            want.insert(n - 1, "x");
+            let got = add(&"}\n".repeat(8), json!(n), "x").unwrap();
+            assert_eq!(got, want.join("\n") + "\n", "line {n}");
+        }
+        assert!(add("a\n", json!(3), "x").unwrap_err().contains("1 lines"));
+        assert!(add("a\n", json!(0), "x").is_err() && add("a\n", json!("b"), "x").is_err());
+        fs::write(d.path().join(".env"), "A=1\n").unwrap();
+        for path in [".env", "../x", ""] {
+            let args = json!({"path": path, "line": 1, "new": "x"});
+            assert!(insertion(d.path(), &args, "").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_edit_with_a_wrong_line_is_shown_the_closest_place() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = "// text\n}\n".repeat(1_000);
+        text.push_str("fn size() {\n    let n = 1;\n}\n\n}\nfn other() {}\n");
+        fs::write(d.path().join("a.rs"), &text).unwrap();
+        let change = |old: &str| {
+            let args = json!({"path": "a.rs", "old": old, "new": "x"});
+            let change = parse_mutation("replace_text", &args, "").unwrap();
+            check_mutation(d.path(), &change).unwrap_err()
+        };
+        let said = change("    let n = 1;\n}\n}\nfn other() {}");
+        assert!(
+            said.contains("fn size() {\n    let n = 1;\n}\n\n}\nfn other() {}"),
+            "{said}"
+        );
+        assert!(said.contains("lines 1999-2006"), "{said}");
+        assert!(change("nothing like it\n}").contains("Use read_file"));
+    }
+
+    #[test]
+    fn a_long_file_says_what_is_further_down_and_where_it_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = "// text\n".repeat(1_000);
+        text.push_str("pub async fn one() {}\nimpl<T> Two {\n    fn three() {}\n    const FOUR: u8 = 4;\n}\nclass Five:\n");
+        fs::write(d.path().join("a.rs"), &text).unwrap();
+        let first = read_file_up_to(d.path(), "a.rs", 1, 7_000).unwrap();
+        assert!(first.contains("1001: pub async fn one() {}\n1002: impl<T> Two {\n1003:     fn three() {}\n1006: class Five:\n"));
+        assert!(!first.contains("FOUR"));
+        assert!(first
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("[showing lines 1-"));
+        // A small allowance is not spent on it.
+        assert!(!read_file(d.path(), "a.rs", 1).unwrap().contains("fn one"));
+        let last = read_file(d.path(), "a.rs", 1_006).unwrap();
+        assert_eq!(
+            last,
+            "class Five:\n[showing lines 1006-1006. This is the end of the file.]\n"
+        );
+        assert!(outline(&"fn a() {}\n".repeat(2_000), 1).len() < OUTLINE_BYTES + 100);
+    }
+
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
@@ -1145,11 +1477,37 @@ mod tests {
         fs::write(d.path().join("a.txt"), "word\n".repeat(100)).unwrap();
         assert!(search(d.path(), "word", "")
             .unwrap()
-            .contains("[stopped at"));
+            .contains("[100 places in 1 files; 1 files are shown."));
         let long = format!("{}needle{}", "é".repeat(5000), "x".repeat(5000));
         fs::write(d.path().join("b.txt"), long).unwrap();
         let out = search(d.path(), "needle", "b.txt").unwrap();
         assert!(out.contains("needle") && out.len() < 600, "{out}");
+    }
+
+    #[test]
+    fn one_big_file_or_folder_does_not_hide_the_rest_of_a_big_project() {
+        let d = dir();
+        fs::create_dir_all(d.path().join("a/many")).unwrap();
+        fs::create_dir_all(d.path().join("z/src")).unwrap();
+        for i in 0..300 {
+            fs::write(d.path().join(format!("a/many/{i}.txt")), "x\n").unwrap();
+        }
+        fs::write(d.path().join("a/full.rs"), "price\n".repeat(500)).unwrap();
+        fs::write(d.path().join("z/src/shop.rs"), "fn price() {}\n").unwrap();
+        let list = list_files(d.path(), "").unwrap();
+        assert!(list.contains("a/many/ (300 entries, not shown)"), "{list}");
+        assert!(list.contains("z/src/shop.rs"), "{list}");
+        assert!(list_files_up_to(d.path(), "", 400)
+            .unwrap()
+            .contains("a/many/7.txt"));
+        assert!(list_files(d.path(), "a/many").unwrap().lines().count() <= MAX_LIST_ENTRIES + 1);
+        let found = search(d.path(), "price", "").unwrap();
+        assert!(
+            found.contains("a/full.rs: 497 more in this file"),
+            "{found}"
+        );
+        assert!(found.contains("z/src/shop.rs:1:"), "{found}");
+        assert!(found.contains("[501 places in 2 files; 2 files are shown."));
     }
 
     #[test]

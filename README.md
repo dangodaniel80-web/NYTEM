@@ -131,7 +131,7 @@ triple-m starts with a free cloud model, and nothing costs money unless you turn
 
 - The paid, trial and local models are used only when you choose them, and a project cannot switch one on.
 - The paid models stop at a daily limit that you can set. `/status` shows today's use.
-- **Not tested yet with the real services:** the Qwen, DeepSeek, NVIDIA and local models were tested against stand-ins only.
+- **Not tested yet with the real services:** the Qwen, DeepSeek and local models were tested against stand-ins only. NVIDIA and Groq were tested on small real jobs.
 - Details, the Gemini setup and offline mode: [model settings](docs/GUIDE.md#model-settings).
 
 ## Prefer buttons? Use your browser

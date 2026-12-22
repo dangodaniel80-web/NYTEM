@@ -35,10 +35,10 @@ triple-m do --ask "fix the failing test"  # asks before each change (y = yes, n 
 triple-m do --read-only                   # looks only
 ```
 
-In the default and `--ask` modes it gets these extra tools: `write_file`, `replace_text`, `delete_path` and `run_command`. Installing is done with `run_command`, for example `cargo add serde` or `npm install left-pad`.
+In the default and `--ask` modes it gets these extra tools: `write_file`, `replace_text`, `insert_text`, `delete_path` and `run_command`. Installing is done with `run_command`, for example `cargo add serde` or `npm install left-pad`.
 
 - **A snapshot is taken before the first change**, in both change modes. `triple-m undo` puts the last job back. Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
-- **Commands run in a sandbox on Linux and Mac.** They can write only in the project, the temporary folder and the folders where package managers keep downloads. They cannot read the usual places for keys and logins in your home folder, such as `.ssh`, `.aws` and browser profiles. A `pip` command may also write where Python keeps packages. They can still use the network, and they can change anything in the project. A command has no shell and stops after 2 minutes.
+- **Commands run in a sandbox on Linux and Mac.** They can write only in the project, the temporary folder and the folders where package managers keep downloads. They cannot read the usual places for keys and logins in your home folder, such as `.ssh`, `.aws` and browser profiles. A `pip` command may also write where Python keeps packages. They can still use the network, and they can change anything in the project. A command has no shell and stops after 10 minutes.
   - **Windows has no sandbox yet**, and neither do Linux systems older than kernel 5.13. There, commands run with your own permissions. `triple-m doctor` and `/status` say which it is.
   - If a tool you trust does not work in it, put `TRIPLE_M_SANDBOX=off` in your own settings file. A project's `.env` cannot do that.
   - Run as root (for example in a container), it protects less: a command may then read what other programs were started with.
@@ -47,7 +47,9 @@ In the default and `--ask` modes it gets these extra tools: `write_file`, `repla
 - Commands start without any environment variable whose name contains KEY, TOKEN, SECRET or PASSWORD, so they do not inherit your API keys.
 - File contents it reads and the output of its commands are sent to the model, with credentials removed first. Text in a file can try to give the model orders. In autonomous mode that is a real risk, so do not point it at code you do not trust.
 - A job can be up to 2,000 letters. For more, put the details in a file and name it.
-- It stops after `--max-steps` steps (default 18, at most 25). With `--read-only` it is 8.
+- It stops after `--max-steps` steps: 60 by default with NVIDIA, Qwen, DeepSeek or Gemini, 25 with Groq or a model on your computer, and at most 80. With `--read-only` it is 8.
+- **Big projects.** How much Triple M reads at once follows from the model. NVIDIA, Qwen, DeepSeek and Gemini get up to 160 KB in one step and 16 KB of a file at a time. Groq's free tier allows about 6 KB in one step and 3 KB of a file, so it suits small jobs, also inside a big project. In a test on a project of 18,000 lines, the free Groq models found and fixed an easy bug, but not a harder one. The free NVIDIA models fixed both. With NVIDIA it also added small new features that touch two files, with a test: 5 of 6 tries worked, and one ran out of steps. Larger features were not tested, so ask for those in parts. After a failed check the big model makes a new plan, up to three in one job. When some tests failed before the job began, the receipt says how many failed before and after. A job on a big project can use more than a million tokens, which matters for the paid models.
+- **Hard jobs.** `TRIPLE_M_POWER=high` lets the big model of NVIDIA, Qwen or DeepSeek do every step. It is stronger and slower, and with the paid ones it costs more.
 - Limits are enforced in code, not left to the model: a fixed number of steps, a fixed tool list, and each tool checks its own input. `read_diff` serves only files in the change. `dependency_check` takes only `Cargo.toml`, `package.json` or `requirements.txt` inside the project, and does not follow links.
 - Credentials are removed from the goal and from every tool result before they are sent. Every request stays within the provider's size limit, dropping the oldest results first.
 - What it reads is sent to the model: the change and your written rules. A dependency check looks package names up on crates.io, npm or PyPI.
@@ -88,7 +90,7 @@ The [README](../README.md#models) lists the models. These settings go in your ow
   - Another planner: `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. Another quick model: `NVIDIA_FAST_MODEL`. One model for everything: `NVIDIA_FAST_MODEL=off`.
   - It is a free trial for testing, with a limit of about 40 requests a minute. NVIDIA records what is sent, so do not use it with private code.
 - **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `TRIPLE_M_LOCAL_MODEL=qwen3.8:27b` is a smaller download (about 18 GB) for one graphics card. `TRIPLE_M_LOCAL_MODEL` takes any other name too, and `TRIPLE_M_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
-- **Not tested yet with the real services:** the Qwen, DeepSeek, NVIDIA and local models were tested against stand-ins only.
+- **Not tested yet with the real services:** the Qwen, DeepSeek and local models were tested against stand-ins only. NVIDIA and Groq were tested on small real jobs.
 
 The free cloud models:
 

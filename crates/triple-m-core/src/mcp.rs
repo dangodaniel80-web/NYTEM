@@ -409,6 +409,7 @@ mod tests {
             "delete_path",
             "run_command",
             "replace_text",
+            "insert_text",
             "restore",
         ] {
             assert!(
