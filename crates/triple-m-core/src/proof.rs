@@ -821,6 +821,14 @@ fn judge(
                 after.failed.unwrap_or(0)
             ),
         ),
+        (Failed, Failed) if after.failed == before.failed && now > was => (
+            Verdict::StillFailing,
+            format!(
+                "As many tests fail as before the job ({}), and {} more now pass. The check does not pass yet.",
+                before.failed.unwrap_or(0),
+                now - was
+            ),
+        ),
         (_, Failed | TimedOut) => said(
             Verdict::StillFailing,
             "Still failing. The check does not pass yet.",
@@ -1269,9 +1277,11 @@ mod tests {
         let (kind, said) = text(m(Failed, 10, 3), &[]);
         assert_eq!(kind, Verdict::StillFailing);
         assert!(said.starts_with("Partly fixed. 4 tests failed before and 3 after."));
+        let (kind, said) = text(m(Failed, 10, 4), &[]);
+        assert_eq!(kind, Verdict::StillFailing);
+        assert!(said.starts_with("As many tests fail as before the job (4), and 1 more"));
         for (after, changed) in [
             (m(Failed, 9, 3), vec![]),
-            (m(Failed, 10, 4), vec![]),
             (m(Failed, 10, 3), vec!["a test".to_string()]),
         ] {
             assert!(text(after, &changed).1.starts_with("Still failing."));

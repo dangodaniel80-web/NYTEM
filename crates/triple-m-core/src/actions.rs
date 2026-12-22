@@ -66,6 +66,7 @@ const MAX_SEARCH_FILES: usize = 20_000;
 pub const CHANGE_TOOLS: &[(&str, &str)] = &[
     ("write_file", "creates or overwrites a file. Fields: \"path\" and \"content\" (the whole new file)."),
     ("replace_text", "changes part of a file. Fields: \"path\", \"old\" (text that appears exactly once in the file) and \"new\". Use whole lines, with the spaces at the start of each."),
+    ("insert_text", "adds new lines to a file and changes nothing else. Fields: \"path\", \"new\" (the lines to add) and \"line\": the number of the line they go in front of, or \"end\" for after the last line."),
     ("delete_path", "deletes a file or a folder. Field: \"path\"."),
     ("run_command", "runs one program with no shell, in the project folder. Also how you install: for example [\"cargo\", \"add\", \"serde\"] or [\"npm\", \"install\", \"left-pad\"]. Field: \"command\", a list of strings: the program, then its arguments."),
 ];
@@ -456,6 +457,9 @@ pub fn read_file_up_to(
         next_line = i + 2;
     }
     if next_line <= total {
+        if first == 1 && most > READ_CHUNK_BYTES {
+            out.push_str(&outline(&text, next_line));
+        }
         out.push_str(&format!(
             "[showing lines {first}-{}. The file has {total} lines. Use \"start\": {next_line} for more.]\n",
             next_line - 1
@@ -464,8 +468,89 @@ pub fn read_file_up_to(
         out.push_str(&format!(
             "[the file has {total} lines; nothing at line {first}.]\n"
         ));
+    } else if first > 1 {
+        out.push_str(&format!(
+            "[showing lines {first}-{total}. This is the end of the file.]\n"
+        ));
     }
     Ok(out)
+}
+
+/// The most bytes of an outline.
+const OUTLINE_BYTES: usize = 5_000;
+const OUTLINE_LINE: usize = 90;
+
+/// Whether a line begins a function, type or the like, in the common languages.
+fn begins_a_part(line: &str) -> bool {
+    const BEFORE: &[&str] = &[
+        "pub",
+        "pub(crate)",
+        "pub(super)",
+        "async",
+        "unsafe",
+        "export",
+        "default",
+        "public",
+        "private",
+        "protected",
+        "static",
+        "abstract",
+        "final",
+    ];
+    const KINDS: &[&str] = &[
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "mod",
+        "macro_rules!",
+        "def",
+        "class",
+        "function",
+        "interface",
+        "type",
+        "func",
+        "namespace",
+        "module",
+    ];
+    // `impl<T>` and `function*` are the same words with something attached.
+    let word = |w: &str| KINDS.contains(&w.split(['<', '*', '(']).next().unwrap_or(w));
+    let mut words = line.split_whitespace().skip_while(|w| BEFORE.contains(w));
+    let first = words.next().unwrap_or("");
+    // A constant is only of interest at the outer level.
+    word(first) || (first == "const" && !line.starts_with(char::is_whitespace))
+}
+
+/// The functions and types from line `from` on, each with its line number, so that a model can go
+/// straight to the right part of a long file. When that is too much, only the outer ones.
+fn outline(text: &str, from: usize) -> String {
+    let parts = |outer: bool| -> Vec<String> {
+        text.lines()
+            .enumerate()
+            .skip(from - 1)
+            .filter(|(_, l)| begins_a_part(l) && !(outer && l.starts_with(char::is_whitespace)))
+            .map(|(i, l)| {
+                let l: String = l.trim_end().chars().take(OUTLINE_LINE).collect();
+                format!("{}: {l}\n", i + 1)
+            })
+            .collect()
+    };
+    let size = |list: &[String]| list.iter().map(String::len).sum::<usize>();
+    let mut list = parts(false);
+    if size(&list) > OUTLINE_BYTES {
+        list = parts(true);
+    }
+    while size(&list) > OUTLINE_BYTES {
+        list.pop();
+    }
+    if list.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[further down in this file, by line number:]\n{}",
+        list.concat()
+    )
 }
 
 fn text_field(args: &Value, key: &str) -> Option<String> {
@@ -1000,7 +1085,7 @@ pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
                 0 => Err(match close_lines(&text, old) {
                     Some(lines) => format!("the \"old\" text was not found, because its spaces are not the same as in the file. The file has exactly this:\n{lines}"),
                     None if text.len() <= SHOWN_BYTES => format!("the \"old\" text was not found. Copy it exactly, including spaces and comments. The file is now:\n{text}"),
-                    None => "the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string(),
+                    None => closest_lines(&text, old).unwrap_or_else(|| "the \"old\" text was not found in the file. Use read_file to copy it exactly, including spaces and line breaks.".to_string()),
                 }),
                 n => Err(format!(
                     "the \"old\" text appears {n} times; include more surrounding text so it appears exactly once."
@@ -1050,6 +1135,103 @@ pub fn with_real_line_breaks(root: &Path, mutation: Mutation) -> Mutation {
         path: path.clone(),
         old: meant,
         new: real(new),
+    }
+}
+
+/// Where most lines of `old` stand in the file, with the lines around it, for an edit that has
+/// some of the lines wrong. Without this a model can send the same wrong text again and again.
+fn closest_lines(text: &str, old: &str) -> Option<String> {
+    // Whole keys are hidden first: a part of one would not be known for what it is.
+    let text = crate::secrets::mask_private_key_bodies(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let want: Vec<&str> = old.lines().map(str::trim).take(200).collect();
+    // Each line that is found votes for the place where the whole text would begin.
+    let mut votes = std::collections::BTreeMap::<isize, usize>::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        for (j, wanted) in want.iter().enumerate() {
+            // A line such as `}` is everywhere and says little.
+            if line == *wanted && !line.is_empty() {
+                let weight = if line.len() > 3 { 10 } else { 1 };
+                *votes.entry(i as isize - j as isize).or_default() += weight;
+            }
+        }
+    }
+    let (start, best) = votes.into_iter().max_by_key(|(at, n)| (*n, -at))?;
+    if best < 10 {
+        return None;
+    }
+    let from = start.saturating_sub(3).max(0) as usize;
+    let to = (start + want.len() as isize + 4).max(1) as usize;
+    let to = to.min(lines.len()).min(from + SHOWN_LINES);
+    Some(format!(
+        "the \"old\" text was not found. The closest place is lines {}-{to}, which are exactly this:\n{}",
+        from + 1,
+        lines[from..to].join("\n")
+    ))
+}
+
+/// Turns "add these lines at line N" into a change of an exact text, so that the question to the
+/// person, the checks and the undo are the same as for any other edit.
+pub fn insertion(root: &Path, args: &Value, input: &str) -> Result<Mutation, String> {
+    let path = text_field(args, "path").unwrap_or_else(|| input.to_string());
+    let new = ["new", "text", "content"]
+        .iter()
+        .find_map(|k| text_field(args, k))
+        .filter(|n| !n.is_empty());
+    let (false, Some(mut new)) = (path.trim().is_empty(), new) else {
+        return Err("insert_text needs \"path\", \"new\" and \"line\".".to_string());
+    };
+    if new.len() > MAX_WRITE_BYTES {
+        return Err(format!("the new text is over {MAX_WRITE_BYTES} bytes."));
+    }
+    let text = read_text(&confine(root, &path)?)?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let line = match args.get("line") {
+        Some(Value::String(t)) if t.trim() == "end" => lines.len() + 1,
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str()?.trim().parse().ok())
+            .ok_or("\"line\" must be a line number or \"end\".")? as usize,
+        None => return Err("insert_text needs a \"line\": a number, or \"end\".".to_string()),
+    };
+    if line == 0 || line > lines.len() + 1 {
+        return Err(format!("the file has {} lines.", lines.len()));
+    }
+    if text.contains("\r\n") && !new.contains("\r\n") {
+        new = new.replace('\n', "\r\n");
+    }
+    if !new.ends_with('\n') {
+        new.push_str(if text.contains("\r\n") { "\r\n" } else { "\n" });
+    }
+    if lines.is_empty() {
+        return Ok(Mutation::Write { path, content: new });
+    }
+    // The text around the place, as short as it can be while it is there only once.
+    let mut size = 1;
+    loop {
+        let (from, to) = if line > lines.len() {
+            (lines.len().saturating_sub(size), lines.len())
+        } else {
+            let to = (line - 1 + size).min(lines.len());
+            (to.saturating_sub(size).min(line - 1), to)
+        };
+        let old = lines[from..to].concat();
+        if text.matches(old.as_str()).count() == 1 || size >= lines.len() {
+            let before = lines[from..(line - 1).min(to)].concat();
+            let gap = if before.is_empty() || before.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let after = lines[(line - 1).min(to)..to].concat();
+            return Ok(Mutation::Replace {
+                path,
+                old,
+                new: format!("{before}{gap}{new}{after}"),
+            });
+        }
+        size *= 2;
     }
 }
 
@@ -1183,6 +1365,81 @@ pub fn apply(root: &Path, mutation: &Mutation) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lines_are_added_where_asked_and_nothing_else_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let add = |before: &str, line: Value, new: &str| {
+            fs::write(d.path().join("a.txt"), before).unwrap();
+            let args = json!({"path": "a.txt", "line": line, "new": new});
+            let change = insertion(d.path(), &args, "")?;
+            apply(d.path(), &change)?;
+            Ok::<_, String>(fs::read_to_string(d.path().join("a.txt")).unwrap())
+        };
+        assert_eq!(add("a\nb\n", json!(1), "x").unwrap(), "x\na\nb\n");
+        assert_eq!(add("a\nb\n", json!("2"), "x\n").unwrap(), "a\nx\nb\n");
+        assert_eq!(add("a\nb", json!("end"), "x").unwrap(), "a\nb\nx\n");
+        assert_eq!(add("", json!("end"), "x").unwrap(), "x\n");
+        assert_eq!(add("a\r\nb\r\n", json!(2), "x").unwrap(), "a\r\nx\r\nb\r\n");
+        // The same lines many times: it still lands in the right place.
+        for n in 1..=9 {
+            let mut want = vec!["}"; 8];
+            want.insert(n - 1, "x");
+            let got = add(&"}\n".repeat(8), json!(n), "x").unwrap();
+            assert_eq!(got, want.join("\n") + "\n", "line {n}");
+        }
+        assert!(add("a\n", json!(3), "x").unwrap_err().contains("1 lines"));
+        assert!(add("a\n", json!(0), "x").is_err() && add("a\n", json!("b"), "x").is_err());
+        fs::write(d.path().join(".env"), "A=1\n").unwrap();
+        for path in [".env", "../x", ""] {
+            let args = json!({"path": path, "line": 1, "new": "x"});
+            assert!(insertion(d.path(), &args, "").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_edit_with_a_wrong_line_is_shown_the_closest_place() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = "// text\n}\n".repeat(1_000);
+        text.push_str("fn size() {\n    let n = 1;\n}\n\n}\nfn other() {}\n");
+        fs::write(d.path().join("a.rs"), &text).unwrap();
+        let change = |old: &str| {
+            let args = json!({"path": "a.rs", "old": old, "new": "x"});
+            let change = parse_mutation("replace_text", &args, "").unwrap();
+            check_mutation(d.path(), &change).unwrap_err()
+        };
+        let said = change("    let n = 1;\n}\n}\nfn other() {}");
+        assert!(
+            said.contains("fn size() {\n    let n = 1;\n}\n\n}\nfn other() {}"),
+            "{said}"
+        );
+        assert!(said.contains("lines 1999-2006"), "{said}");
+        assert!(change("nothing like it\n}").contains("Use read_file"));
+    }
+
+    #[test]
+    fn a_long_file_says_what_is_further_down_and_where_it_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = "// text\n".repeat(1_000);
+        text.push_str("pub async fn one() {}\nimpl<T> Two {\n    fn three() {}\n    const FOUR: u8 = 4;\n}\nclass Five:\n");
+        fs::write(d.path().join("a.rs"), &text).unwrap();
+        let first = read_file_up_to(d.path(), "a.rs", 1, 7_000).unwrap();
+        assert!(first.contains("1001: pub async fn one() {}\n1002: impl<T> Two {\n1003:     fn three() {}\n1006: class Five:\n"));
+        assert!(!first.contains("FOUR"));
+        assert!(first
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("[showing lines 1-"));
+        // A small allowance is not spent on it.
+        assert!(!read_file(d.path(), "a.rs", 1).unwrap().contains("fn one"));
+        let last = read_file(d.path(), "a.rs", 1_006).unwrap();
+        assert_eq!(
+            last,
+            "class Five:\n[showing lines 1006-1006. This is the end of the file.]\n"
+        );
+        assert!(outline(&"fn a() {}\n".repeat(2_000), 1).len() < OUTLINE_BYTES + 100);
+    }
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

@@ -280,7 +280,7 @@ fn step_text(tool: &str, input: &str) -> String {
         "list_files" => "Looking at what is in the project",
         "read_file" => "Reading",
         "write_file" => "Writing",
-        "replace_text" => "Changing",
+        "replace_text" | "insert_text" => "Changing",
         "delete_path" => "Deleting",
         "run_command" => "Running",
         "changed_files" | "read_diff" => "Looking at recent changes",
@@ -291,9 +291,8 @@ fn step_text(tool: &str, input: &str) -> String {
         other => return format!("Using {other} {input}").trim_end().to_string(),
     };
     match tool {
-        "read_file" | "write_file" | "replace_text" | "delete_path" | "run_command" => {
-            format!("{what} {input}").trim_end().to_string()
-        }
+        "read_file" | "write_file" | "replace_text" | "insert_text" | "delete_path"
+        | "run_command" => format!("{what} {input}").trim_end().to_string(),
         _ => what.to_string(),
     }
 }
