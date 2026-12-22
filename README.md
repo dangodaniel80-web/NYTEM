@@ -54,7 +54,7 @@ That opens the chat screen. Type `hello`, or tell it what to fix.
 
 **Warnings you may see:** the program is not signed yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
 
-**No download for the newest version yet?** Downloads appear once a version tag (for example `v0.2.0`) is pushed, and then the `release` workflow builds all three. Until then, build from source (next section).
+**Making a release (maintainers):** set the version in `Cargo.toml`, then push the matching tag (for example `v0.2.0`). The `release` workflow builds all three downloads, and stops if the tag and the version differ.
 
 ## Build from source (for contributors)
 
@@ -84,7 +84,7 @@ The agent follows a few engineering habits, written into its instructions and ch
 
 - It reads and finds the cause before it changes anything, and makes the smallest change that solves the goal.
 - A snapshot is taken before the first change, so you can go back.
-- **Proof before "done".** After it edits or deletes files, it may not finish until a command it ran has finished successfully (the tests or the build). A command that fails does not count. If it tries, it is sent back once. If nothing can be run, it must say plainly that the work was not verified.
+- **Proof before "done".** After it edits or deletes files, it may not finish until a command it ran has finished successfully (the tests or the build). A command that fails does not count, and neither does one that only looks around or installs, such as `ls`, `git diff` or `npm install`. If it tries, it is sent back once. If nothing can be run, it must say plainly that the work was not verified.
 - It must not weaken or delete a test to make it pass, and its report says what it changed, what it ran and what that showed.
 
 These habits are in the spirit of "agentic engineering" and of [pstack](https://flaviocopes.com/pstack) (a verification-first set of workflows for coding agents, as described in public write-ups; I have not read its source). triple-m does not include pstack's skills or code; the rules above are its own and are small.
@@ -103,7 +103,7 @@ cargo run -p triple-m-cli -- check-deps Cargo.toml
 
 ## Snapshots
 
-`snapshot` saves a copy of the working tree in `.triple-m/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore never deletes files, and `.env`, `.git` and `target/` are never copied.
+`snapshot` saves a copy of the working tree in `.triple-m/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore deletes nothing except files the agent wrote after that snapshot, and only while they are unchanged; the preview lists them. `.env`, `.git` and `target/` are never copied, and snapshots are kept out of git.
 
 ```bash
 cargo run -p triple-m-cli -- snapshot
@@ -179,7 +179,7 @@ cargo run -p triple-m-cli -- review --root path/to/repo
   - Anthropic is disabled in this build because it is paid.
 - Credentials are removed from the diff before it is sent. The diff is capped at 12 KB, because Groq's free tier allows only about 8,000 tokens a minute. A cut diff is reported.
 - The command says which provider receives the diff before it runs.
-- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start.
+- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start. Only triple-m's own settings are taken from it (`TRIPLE_M_...`, `GROQ_...`, `GEMINI_...`, `RUST_LOG`).
 
 ## Check a change against written rules
 
@@ -246,14 +246,13 @@ cargo run -p triple-m-cli -- agent --root path/to/repo --read-only              
 
 In the default and `--ask` modes it gets these extra tools: `list_files`, `read_file`, `write_file`, `replace_text`, `delete_path` and `run_command`. Installing is done with `run_command`, for example `cargo add serde` or `npm install left-pad`.
 
-- **A snapshot is taken before the first change**, in both change modes. The run ends by printing how to go back (`restore <id> --yes`). Restore puts old files back. It does not delete files the agent created, and `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots, and a project holds at most 50.
+- **A snapshot is taken before the first change**, in both change modes. The run ends by printing how to go back (`restore <id> --yes`). Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
 - **Not a sandbox.** A command runs with your own permissions, with no shell, in the project folder, for at most 2 minutes. A program can do more than a snapshot can undo, such as change files outside the project. Because it is autonomous by default, use it on a project you can afford to lose or have in git.
 - **Refused in code, whatever the model says:** paths outside the project, `..`, symbolic links, `.git`, `.triple-m`, `.env` files and key files (`.pem`, `.key`, `id_rsa` and similar); a list of programs (and programs that start other programs, such as `env` and `xargs`) that can wipe a disk or take over the machine (`sudo`, `format`, `dd`, `shutdown`), delete outside the snapshot (`rm`, `del`), send files out (`curl`, `wget`, `ssh`, `scp`), or run unchecked text (`sh`, `bash`, `cmd`, `powershell`); and `git push`, `git clean`, `git reset --hard`. The list is a guard against mistakes. It is not complete, and a program such as `python` could still do these things.
 - Commands start without any environment variable whose name contains KEY, TOKEN, SECRET or PASSWORD, so they do not inherit your API keys.
 - File contents it reads and the output of its commands are sent to the model, with credentials removed first. Text in a file can try to give the model orders. In autonomous mode that is a real risk, so do not point it at code you do not trust.
-- It stops after `--max-steps` steps (default 12, at most 25).
-
-- Limits are enforced in code, not left to the model: at most 8 steps and 10 model calls per run, a fixed tool list, and each tool checks its own input. `read_diff` serves only files in the change. `dependency_check` takes only `Cargo.toml`, `package.json` or `requirements.txt` inside the project, and does not follow links.
+- It stops after `--max-steps` steps (default 12, at most 25). With `--read-only` it is 8.
+- Limits are enforced in code, not left to the model: a fixed number of steps, a fixed tool list, and each tool checks its own input. `read_diff` serves only files in the change. `dependency_check` takes only `Cargo.toml`, `package.json` or `requirements.txt` inside the project, and does not follow links.
 - Credentials are removed from the goal and from every tool result before they are sent. Every request stays within the provider's size limit, dropping the oldest results first.
 - What it reads is sent to the model: the change and your written rules. A dependency check looks package names up on crates.io, npm or PyPI.
 - On Groq's free tier the agent waits and retries when the rate limit is reached, so a run can take a few minutes.

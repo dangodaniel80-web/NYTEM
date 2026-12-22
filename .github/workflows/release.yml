@@ -15,6 +15,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A download must report the version it was released as.
+      - name: Check that the tag matches the program's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "The tag is $TAG but Cargo.toml says $VERSION. Change one of them." >&2
+            exit 1
+          fi
+
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,7 +64,7 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        run: cargo build --release -p triple-m-cli
+        run: cargo build --release --locked -p triple-m-cli
 
       - name: Smoke test the release program
         shell: bash
