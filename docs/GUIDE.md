@@ -10,7 +10,7 @@ Run `triple-m` with no command (or `triple-m chat --root path/to/project`) to op
 - It starts in **autonomous** mode: it changes things without asking, and takes a snapshot first. `/ask` makes it show each change and wait for one key: `y` yes, `n` no, `a` yes to all from now on. `/read` makes it look only. `/auto` goes back to autonomous. Set `TRIPLE_M_MODE=ask` (or `read`) in `.env` to start in another mode.
 - **Jobs:** `/fix` finds what is broken, fixes it and proves it (`/fix src/` looks only there). `/check` does the same but only reports. `/test` runs your project's tests without the AI. `/review` reviews your own uncommitted change.
 - **Undo:** `/changes` shows what the last job changed, line by line. `/undo` puts those files back and `/redo` brings the agent's version back. This still works after you close triple-m. `/snapshots` and `/restore ID` go back to an older copy of the whole project.
-- **Other:** `/model` shows the AI models and switches between them, `/new` forgets the conversation, `/status`, `/steps N`, `/help`, `/quit`. Ctrl+C stops a job after its current step.
+- **Other:** `/model` shows the AI models and switches between them, `/new` forgets the conversation, `/status`, `/steps N`, `/help`, `/quit`. Ctrl+C stops a job, also while the model is thinking.
 - The older names `/charge`, `/look` and `/fallback` still work.
 - `/color coral|cyan|blue|violet|green|amber` changes the accent colour. Set `TRIPLE_M_COLOR` in `.env` to keep one. Set `NO_COLOR=1` for no colour.
 - Each goal is a separate run: it does not remember the previous goal.

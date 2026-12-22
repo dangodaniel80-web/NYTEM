@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 
 use crate::error::CoreError;
 use crate::model::{
-    agent_with_limit, daily_tag, json_error_excerpt, openai_body, parse_non_empty_openai_reply,
-    send_with_busy_retry, ChatRequest, ModelClient,
+    agent_with_limit, daily_tag, is_timeout, json_error_excerpt, openai_body,
+    parse_non_empty_openai_reply, send_with_busy_retry, stop_asked, unless_stopped, ChatRequest,
+    ModelClient, STOPPED,
 };
 
 /// The most one reply may hold, hidden thinking included. This is what bounds the cost of a call.
@@ -23,6 +24,9 @@ const LONG_REPLY_TOKENS: u32 = 32_000;
 /// A model on your own computer reads and writes more slowly than a data centre.
 const LOCAL_LIMIT: Duration = Duration::from_secs(900);
 const CLOUD_LIMIT: Duration = Duration::from_secs(300);
+/// A quick model answers a step in seconds. After this long the request is stuck, and the big model
+/// takes the step.
+const QUICK_LIMIT: Duration = Duration::from_secs(60);
 /// Small enough for the 32,000 token window the README asks you to set.
 const LOCAL_INPUT_BYTES: usize = 24_000;
 /// The most tokens a day that a paid service may use, unless you set another number.
@@ -261,6 +265,8 @@ pub struct ServiceClient {
     shown: String,
     /// Set when the quick model kept giving unusable replies: the big one then does the steps too.
     gave_up: AtomicBool,
+    /// How long the quick model may take for one step.
+    quick_limit: Duration,
     /// Only for a paid service.
     meter: Option<Meter>,
 }
@@ -320,6 +326,7 @@ impl ServiceClient {
             quick,
             shown,
             gave_up: AtomicBool::new(false),
+            quick_limit: QUICK_LIMIT,
             meter: match service.paid {
                 true => Some(Meter::from_settings(get)?),
                 false => None,
@@ -353,45 +360,79 @@ impl ServiceClient {
         }
     }
 
-    /// Sends one request, a GET when there is no body. Errors never hold the key.
-    fn send(&self, path: &str, body: Option<&Value>) -> Result<(u16, String), CoreError> {
-        let url = format!("{}{path}", self.base);
-        let agent = if self.is_local() {
-            // No proxy: it could be on another computer.
-            agent_with_limit(LOCAL_LIMIT, true)?
+    /// How long an answer from the big model may take.
+    fn limit(&self) -> Duration {
+        if self.is_local() {
+            LOCAL_LIMIT
         } else {
-            agent_with_limit(CLOUD_LIMIT, false)?
-        };
+            CLOUD_LIMIT
+        }
+    }
+
+    /// Sends one request, a GET when there is no body. Errors never hold the key.
+    fn send(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<(u16, String), CoreError> {
+        let url = format!("{}{path}", self.base);
+        // No proxy for a local model: it could be on another computer.
+        let agent = agent_with_limit(limit, self.is_local())?;
         let auth = self.api_key.as_ref().map(|key| format!("Bearer {key}"));
-        let sent = match body {
-            Some(body) => {
-                let mut request = agent.post(&url).header("Content-Type", "application/json");
-                if let Some(auth) = &auth {
-                    request = request.header("Authorization", auth);
+        let body = body.map(Value::to_string);
+        let sent = unless_stopped(move || {
+            let sent = match body {
+                Some(body) => {
+                    let mut request = agent.post(&url).header("Content-Type", "application/json");
+                    if let Some(auth) = &auth {
+                        request = request.header("Authorization", auth);
+                    }
+                    request.send(body)
                 }
-                request.send(body.to_string())
-            }
-            None => {
-                let mut request = agent.get(&url);
-                if let Some(auth) = &auth {
-                    request = request.header("Authorization", auth);
+                None => {
+                    let mut request = agent.get(&url);
+                    if let Some(auth) = &auth {
+                        request = request.header("Authorization", auth);
+                    }
+                    request.call()
                 }
-                request.call()
-            }
+            };
+            // Ok is a reply or why it could not be read, Err is no reply at all.
+            sent.map(|response| {
+                let status = response.status().as_u16();
+                response
+                    .into_body()
+                    .read_to_string()
+                    .map(|text| (status, text))
+            })
+        });
+        let Some(sent) = sent else {
+            return Err(self.fail(STOPPED.to_string()));
         };
-        let response = sent.map_err(|e| {
+        let read = sent.map_err(|e| {
             self.fail(if self.is_local() {
                 format!("no model is running on this computer ({e}). Open Ollama, then try again.")
             } else {
                 e.to_string()
             })
         })?;
-        let status = response.status().as_u16();
-        let text = response
-            .into_body()
-            .read_to_string()
-            .map_err(|e| self.fail(e.to_string()))?;
-        Ok((status, text))
+        read.map_err(|e| self.fail(e.to_string()))
+    }
+
+    /// Says in plain words that the model did not answer in time, and what to do about it.
+    fn in_time(&self, sent: Result<String, CoreError>) -> Result<String, CoreError> {
+        sent.map_err(|e| {
+            if !is_timeout(&e.to_string()) {
+                return e;
+            }
+            self.fail(format!(
+                "'{}' did not answer within {} minutes, so the job stopped. It may be too slow or too busy. If you chose this model yourself, take {} out of your settings file to go back to the usual one.",
+                self.model,
+                self.limit().as_secs() / 60,
+                self.service.model_setting
+            ))
+        })
     }
 
     fn chat(&self, request: &ChatRequest, step: bool) -> Result<String, CoreError> {
@@ -404,14 +445,36 @@ impl ServiceClient {
                 )));
             }
         }
-        let model = self.quick().filter(|_| step).unwrap_or(&self.model);
-        let text = self.chat_with(model, request, step, Duration::from_secs(2), |body| {
-            let sent = self.send("/chat/completions", Some(body));
-            if let (Some(meter), Ok((200, reply))) = (&self.meter, &sent) {
-                meter.add(&day, tokens_of(body, reply));
-            }
-            sent
-        })?;
+        let ask = |model: &str, limit: Duration| {
+            self.chat_with(model, request, step, Duration::from_secs(2), |body| {
+                let sent = self.send("/chat/completions", Some(body), limit);
+                if let Some(meter) = &self.meter {
+                    match &sent {
+                        Ok((200, reply)) => meter.add(&day, tokens_of(body, reply)),
+                        // Not waited for to the end, but the service may still charge for it.
+                        Err(e) if stop_asked() || is_timeout(&e.to_string()) => {
+                            meter.add(&day, tokens_of(body, ""));
+                        }
+                        _ => {}
+                    }
+                }
+                sent
+            })
+        };
+        let quick = self.quick().filter(|_| step);
+        let (model, text) = match quick {
+            Some(quick) => match ask(quick, self.quick_limit) {
+                Err(e) if is_timeout(&e.to_string()) && !stop_asked() => (
+                    self.model.as_str(),
+                    self.in_time(ask(&self.model, self.limit()))?,
+                ),
+                other => (quick, other?),
+            },
+            None => (
+                self.model.as_str(),
+                self.in_time(ask(&self.model, self.limit()))?,
+            ),
+        };
         parse_non_empty_openai_reply(
             self.service.name,
             &text,
@@ -518,7 +581,7 @@ impl ServiceClient {
     /// tiny reply, because that is the only answer that shows the key and the account are good.
     pub fn check(&self) -> Result<(), CoreError> {
         if self.is_local() {
-            let (status, text) = self.send("/models", None)?;
+            let (status, text) = self.send("/models", None, self.limit())?;
             if status != 200 {
                 return Err(self.fail(self.explain(&self.model, status, &text)));
             }
@@ -537,7 +600,7 @@ impl ServiceClient {
                 },
             );
             body[self.service.limit_field] = json!(16);
-            let (status, text) = self.send("/chat/completions", Some(&body))?;
+            let (status, text) = self.send("/chat/completions", Some(&body), self.limit())?;
             if status != 200 {
                 return Err(self.fail(self.explain(model, status, &text)));
             }
@@ -660,6 +723,58 @@ mod tests {
             _ => get(name),
         };
         assert!(ServiceClient::from_settings(service("qwen").unwrap(), &bad).is_err());
+    }
+
+    #[test]
+    fn a_stuck_quick_model_hands_the_step_to_the_big_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut sent = Vec::new();
+                let mut part = [0u8; 4096];
+                while !String::from_utf8_lossy(&sent).contains("\"model\"") {
+                    let n = stream.read(&mut part).unwrap();
+                    assert!(n > 0, "the request ended early");
+                    sent.extend_from_slice(&part[..n]);
+                }
+                if String::from_utf8_lossy(&sent).contains("deepseek-flash") {
+                    held.push(stream); // never answered
+                    continue;
+                }
+                let body = r#"{"choices":[{"message":{"content":"from the big one"}}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut c = client("deepseek", &[("DEEPSEEK_API_KEY", "k")]).unwrap();
+        c.base = format!("http://{address}");
+        c.quick_limit = Duration::from_millis(400);
+        assert_eq!(c.complete_json(&request()).unwrap(), "from the big one");
+    }
+
+    #[test]
+    fn a_model_that_never_answers_is_named_with_the_way_out() {
+        let c = client(
+            "nvidia",
+            &[("NVIDIA_API_KEY", "k"), ("NVIDIA_MODEL", "a/slow")],
+        )
+        .unwrap();
+        let late = c.in_time(Err(c.fail("timeout: global".into())));
+        let said = late.unwrap_err().to_string();
+        assert!(
+            said.contains("'a/slow' did not answer within 5 minutes"),
+            "{said}"
+        );
+        assert!(said.contains("NVIDIA_MODEL"), "{said}");
+        let other = c.in_time(Err(c.fail("no route".into())));
+        assert!(other.unwrap_err().to_string().contains("no route"));
     }
 
     #[test]
