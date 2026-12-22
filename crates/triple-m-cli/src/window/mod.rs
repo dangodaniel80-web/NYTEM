@@ -23,7 +23,7 @@ use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS};
 use triple_m_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
 use triple_m_core::secrets::strip_controls;
-use triple_m_core::services::{service, ServiceClient, SERVICES};
+use triple_m_core::services::{service, SERVICES};
 use triple_m_core::{client_from_settings, snapshot, CoreError, ModelClient};
 
 const PAGE: &str = include_str!("index.html");
@@ -594,6 +594,9 @@ fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient
     };
     let ProvenOutcome { outcome, receipt } =
         run_proven(root, goal, client, &config, &mut show, approver);
+    if let Some(receipt) = receipt.as_ref().filter(|_| app.memory.is_some()) {
+        crate::last::save(root, receipt);
+    }
     if outcome.finished {
         app.say("agent", outcome.report.trim());
     } else {
@@ -683,6 +686,9 @@ async fn undo(State(app): State<Shared>) -> Response {
     let done = tokio::task::spawn_blocking(move || {
         let app = &over.0;
         let left = toggle(&root, &mut receipt, snapshot::DEFAULT_LIMIT_BYTES)?;
+        if app.memory.is_some() {
+            crate::last::update(&root, &receipt);
+        }
         app.lock().receipt = Some(receipt);
         app.remember();
         if !left.is_empty() {
@@ -791,7 +797,7 @@ async fn choose_model(State(app): State<Shared>, Json(body): Json<NewModel>) -> 
         );
     }
     let key = body.key.trim().to_string();
-    let key_name = service.map_or(Some("GROQ_API_KEY"), |s| s.key_setting);
+    let key_name = crate::setup::key_setting(service);
     if key_name.is_some() && !crate::setup::is_plain_key(&key) {
         return refuse(StatusCode::BAD_REQUEST, "That does not look like a key.");
     }
@@ -810,28 +816,9 @@ async fn choose_model(State(app): State<Shared>, Json(body): Json<NewModel>) -> 
             );
         }
     }
-    let mut settings = vec![("TRIPLE_M_PROVIDER", service.map_or("auto", |s| s.name))];
-    settings.extend(key_name.map(|name| (name, key.as_str())));
-    let settings: Vec<(&'static str, String)> = settings
-        .into_iter()
-        .map(|(name, value)| (name, value.to_string()))
-        .collect();
-    let saved = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let get = |name: &str| {
-            let new = settings.iter().find(|(n, _)| *n == name);
-            new.map(|(_, value)| value.clone())
-                .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
-        };
-        match service {
-            Some(service) => ServiceClient::from_settings(service, &get)
-                .and_then(|client| client.check())
-                .map_err(|e| e.to_string())?,
-            None => triple_m_core::model::check_groq_key(&key)?,
-        }
-        let path = crate::setup::config_path().ok_or("Your settings folder was not found.")?;
-        let plain: Vec<(&str, &str)> = settings.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        crate::setup::save_settings(&path, &plain).map_err(|e| e.to_string())?;
-        Ok(settings)
+    let saved = tokio::task::spawn_blocking(move || {
+        let key = key_name.map(|_| key.as_str());
+        crate::setup::check_and_save(service, key)
     })
     .await;
     match saved {

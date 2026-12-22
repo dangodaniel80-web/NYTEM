@@ -34,6 +34,8 @@ pub struct Service {
     base: &'static str,
     /// The setting that holds the key. `None` when there is no key.
     pub key_setting: Option<&'static str>,
+    /// Where to get the key, or the program.
+    pub page: &'static str,
     pub model_setting: &'static str,
     pub default_model: &'static str,
     /// The name of the field that limits a reply, thinking included.
@@ -48,6 +50,7 @@ pub const SERVICES: &[Service] = &[
         label: "Qwen on Alibaba Cloud",
         base: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
         key_setting: Some("QWEN_API_KEY"),
+        page: "https://modelstudio.console.alibabacloud.com/ap-southeast-1",
         model_setting: "QWEN_MODEL",
         default_model: "qwen4-max",
         limit_field: "max_completion_tokens",
@@ -58,6 +61,7 @@ pub const SERVICES: &[Service] = &[
         label: "NVIDIA",
         base: "https://integrate.api.nvidia.com/v1",
         key_setting: Some("NVIDIA_API_KEY"),
+        page: "https://build.nvidia.com",
         model_setting: "NVIDIA_MODEL",
         default_model: "nvidia/nemotron-3-ultra-550b-a55b",
         limit_field: "max_tokens",
@@ -68,6 +72,7 @@ pub const SERVICES: &[Service] = &[
         label: "Qwen on this computer",
         base: "",
         key_setting: None,
+        page: "https://ollama.com/download",
         model_setting: "TRIPLE_M_LOCAL_MODEL",
         default_model: "qwen4:35b-a3b",
         limit_field: "max_tokens",

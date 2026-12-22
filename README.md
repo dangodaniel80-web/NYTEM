@@ -292,24 +292,25 @@ Other tools that take an MCP server entry use the same command: `triple-m` with 
 
 ## Interactive screen
 
-Run `triple-m` with no command (or `triple-m chat --root path/to/project`) to open a coloured, interactive screen. Type a goal in plain words and watch the agent work, step by step. The agent is the same one as the `agent` command, with the same limits and the same snapshot before the first change.
+Run `triple-m` with no command (or `triple-m chat --root path/to/project`) to open a coloured, interactive screen. Type a goal in plain words and watch the agent work, step by step. The agent is the same one as the `do` command, with the same limits and the same snapshot before the first change.
 
 - You can just talk to it. Greetings, questions and chat get a direct answer in a few words, and it remembers the last few messages. When you ask for a job, it does the work with its tools. It shows no model brand on screen; `/model` tells you which provider is answering and that your code goes there.
 - It starts in **autonomous** mode: it changes things without asking, and takes a snapshot first. `/ask` makes it show each change and wait for one key: `y` yes, `n` no, `a` yes to all from now on. `/read` makes it look only. `/auto` goes back to autonomous. Set `TRIPLE_M_MODE=ask` (or `read`) in `.env` to start in another mode.
-- `/steps N`, `/snapshots`, `/restore ID` (add `yes` to apply), `/help`, `/quit`.
-- `/charge` sends the agent through the whole project: it runs the tests, finds problems, fixes them and proves the fix. `/charge src/` limits it to one place. `/look` does the same but only reports.
-- `/fallback` shows what the agent changed and puts the files back from the snapshot (asks first). `/status` shows the mode, model and what can be undone. Press Ctrl+C while the agent works to stop it after its current step (`/stop` explains this).
+- **Jobs:** `/fix` finds what is broken, fixes it and proves it (`/fix src/` looks only there). `/check` does the same but only reports. `/test` runs your project's tests without the AI. `/review` reviews your own uncommitted change.
+- **Undo:** `/changes` shows what the last job changed, line by line. `/undo` puts those files back and `/redo` brings the agent's version back. This still works after you close triple-m. `/snapshots` and `/restore ID` go back to an older copy of the whole project.
+- **Other:** `/model` shows the AI models and switches between them, `/new` forgets the conversation, `/status`, `/steps N`, `/help`, `/quit`. Ctrl+C stops a job after its current step.
+- The older names `/charge`, `/look` and `/fallback` still work.
 - `/color coral|cyan|blue|violet|green|amber` changes the accent colour. Set `TRIPLE_M_COLOR` in `.env` to keep one. Set `NO_COLOR=1` for no colour.
 - Each goal is a separate run: it does not remember the previous goal.
 - Without a keyboard (for example when piped), changes are refused unless the mode is autonomous.
 
 ## Run the agent
 
-`agent` is an autonomous AI agent. You give it a goal, and a model decides for itself, step by step, which tool to use next, reads what comes back, and writes a report.
+`do` runs the agent once, without the chat screen. (Its older name, `agent --goal "..."`, still works.) You give it a goal, and a model decides for itself, step by step, which tool to use next, reads what comes back, and writes a report.
 
 ```bash
-cargo run -p triple-m-cli -- agent --root path/to/repo
-cargo run -p triple-m-cli -- agent --root path/to/repo --goal "Check whether the new dependency is real"
+triple-m do
+triple-m do "check whether the new dependency is real"
 ```
 
 Read-only, it can use these tools, and only these: `changed_files`, `read_diff`, `read_rules`, `rules_check`, `dependency_check`, and three that hand a job to another model call: `review_change`, `explain_change` and `check_written_rules` (the same jobs as the `review`, `explain` and `rules-review` commands, each one model call that sends the change to the model, credentials removed). The model chooses which, in what order, and when to stop. It prints each step as it happens.
@@ -317,14 +318,14 @@ Read-only, it can use these tools, and only these: `changed_files`, `read_diff`,
 **By default it is autonomous:** it edits, deletes, runs commands and installs without asking. To change that:
 
 ```bash
-cargo run -p triple-m-cli -- agent --root path/to/repo --goal "Fix the failing test"             # autonomous (default)
-cargo run -p triple-m-cli -- agent --root path/to/repo --ask --goal "Fix the failing test"       # asks before each change (y = yes, n = no, a = yes to all)
-cargo run -p triple-m-cli -- agent --root path/to/repo --read-only                               # looks only
+triple-m do "fix the failing test"        # autonomous (default)
+triple-m do --ask "fix the failing test"  # asks before each change (y = yes, n = no, a = yes to all)
+triple-m do --read-only                   # looks only
 ```
 
 In the default and `--ask` modes it gets these extra tools: `list_files`, `read_file`, `write_file`, `replace_text`, `delete_path` and `run_command`. Installing is done with `run_command`, for example `cargo add serde` or `npm install left-pad`.
 
-- **A snapshot is taken before the first change**, in both change modes. The run ends by printing how to go back (`restore <id> --yes`). Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
+- **A snapshot is taken before the first change**, in both change modes. `triple-m undo` puts the last job back. Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
 - **Not a sandbox.** A command runs with your own permissions, with no shell, in the project folder, for at most 2 minutes. A program can do more than a snapshot can undo, such as change files outside the project. Because it is autonomous by default, use it on a project you can afford to lose or have in git.
 - **Refused in code, whatever the model says:** paths outside the project, `..`, symbolic links, `.git`, `.triple-m`, `.env` files and key files (`.pem`, `.key`, `id_rsa` and similar); a list of programs (and programs that start other programs, such as `env` and `xargs`) that can wipe a disk or take over the machine (`sudo`, `format`, `dd`, `shutdown`), delete outside the snapshot (`rm`, `del`), send files out (`curl`, `wget`, `ssh`, `scp`), or run unchecked text (`sh`, `bash`, `cmd`, `powershell`); and `git push`, `git clean`, `git reset --hard`. The list is a guard against mistakes. It is not complete, and a program such as `python` could still do these things.
 - Commands start without any environment variable whose name contains KEY, TOKEN, SECRET or PASSWORD, so they do not inherit your API keys.

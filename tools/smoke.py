@@ -67,6 +67,27 @@ home = tempfile.mkdtemp(prefix="tm home ")
 code, out = run(["doctor"], root, {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""})
 check("doctor without a key says how to fix it", code != 0 and "triple-m setup" in out, out)
 
+own = {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""}
+for command in ("changes", "undo", "redo"):
+    code, out = run([command] + ([] if command == "changes" else ["--yes"]), root, own)
+    check(f"{command} says so when there is nothing yet", code != 0 and "not changed anything" in out, out)
+code, out = run(["undo"], root, own)
+check("undo without a keyboard asks for --yes", code != 0 and "--yes" in out, out)
+code, out = run(["model"], root, own)
+check("model lists the choices and marks the paid one", code == 0 and "groq" in out and "Paid." in out, out)
+code, out = run(["model", "banana"], root, own)
+check("an unknown model is refused", code != 0 and "banana" in out, out)
+code, out = run(["do", "hi", "--root", os.path.join(root, "nope-missing")], root, own)
+check("do takes the job as plain words", code != 0 and "nope-missing" in out, out)
+tested = tempfile.mkdtemp(prefix="tm test ")
+code, out = run(["test", "--root", tested], root, own)
+check("test says when there are no tests", code != 0 and "no tests" in out, out)
+program = "python" if os.name == "nt" else "python3"
+for wanted, text in ((0, "pass"), (1, "raise SystemExit(3)")):
+    open(os.path.join(tested, "checks.toml"), "w").write(f'[[check]]\nname = "t"\ncommand = ["{program}", "-c", "{text}"]\n')
+    code, out = run(["test", "--root", tested], root, own)
+    check(f"test exits {wanted}", code == wanted and "Result:" in out, out)
+
 hostile = tempfile.mkdtemp(prefix="tm env ")
 open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nTRIPLE_M_LOCAL_ONLY=1\n")
 open(os.path.join(hostile, "requirements.txt"), "w").write("requests\n")

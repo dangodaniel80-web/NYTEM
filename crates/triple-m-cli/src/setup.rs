@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use triple_m_core::model::local_only;
+use triple_m_core::services::{service, Service, ServiceClient, SERVICES};
 
 /// Where the saved settings live: `%APPDATA%\triple-m\config.env` on Windows, otherwise
 /// `$XDG_CONFIG_HOME/triple-m/config.env` or `~/.config/triple-m/config.env`.
@@ -112,6 +114,119 @@ pub fn save_settings(path: &std::path::Path, settings: &[(&str, &str)]) -> Resul
     Ok(())
 }
 
+/// Checks a model and its key, then saves the choice in your own settings file. No service means
+/// the free Groq model. Returns the settings it saved.
+pub fn check_and_save(
+    service: Option<&'static Service>,
+    key: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut settings = vec![(
+        "TRIPLE_M_PROVIDER",
+        service.map_or("auto", |s| s.name).to_string(),
+    )];
+    if let (Some(name), Some(key)) = (key_setting(service), key) {
+        settings.push((name, key.to_string()));
+    }
+    let get = |name: &str| {
+        let new = settings.iter().find(|(n, _)| *n == name);
+        new.map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    };
+    match service {
+        Some(service) => ServiceClient::from_settings(service, &get)
+            .and_then(|client| client.check())
+            .map_err(|e| e.to_string())?,
+        None => triple_m_core::model::check_groq_key(key.unwrap_or_default())?,
+    }
+    let path = config_path().ok_or("Your settings folder was not found.")?;
+    let plain: Vec<(&str, &str)> = settings.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    save_settings(&path, &plain).map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+pub fn key_setting(service: Option<&'static Service>) -> Option<&'static str> {
+    service.map_or(Some("GROQ_API_KEY"), |s| s.key_setting)
+}
+
+/// `/model` and `triple-m model`: without a name it lists the choices, with one it switches.
+/// Returns whether it switched.
+pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
+    use crossterm::style::Stylize;
+    use std::io::IsTerminal;
+    let Some(name) = name else {
+        println!("  Models you can use:");
+        let services = SERVICES
+            .iter()
+            .map(|s| (s.name, format!("{}. {}", s.label, s.notice)));
+        let groq = ("groq", "Free. The default. Sent to Groq.".to_string());
+        for (name, what) in std::iter::once(groq).chain(services) {
+            let width = crate::chat::columns().saturating_sub(13);
+            for (i, line) in crate::chat::fold(&what, width).iter().enumerate() {
+                let name = if i == 0 { name } else { "" };
+                println!("    {}  {line}", format!("{name:<6}").bold());
+            }
+        }
+        println!("  To switch, type for example: {call}model local");
+        return Ok(false);
+    };
+    let service = service(name);
+    if service.is_none() && !["groq", "auto"].contains(&name.trim().to_ascii_lowercase().as_str()) {
+        bail!("There is no model called '{name}'. Type {call}model to see the list.");
+    }
+    if local_only() && service.is_none_or(|s| s.name != "local") {
+        bail!("Offline mode is on, so only a model on this computer can be used.");
+    }
+    if !io::stdin().is_terminal() {
+        bail!("This needs a keyboard. Run it in a terminal.");
+    }
+    if let Some(service) = service {
+        crate::chat::say(
+            &format!("{}: {}", service.label, service.notice),
+            crate::chat::plain,
+        );
+        print!("  Use it? [y] yes   [n] no  ");
+        let _ = io::stdout().flush();
+        let yes = crate::chat::ask_key() == 'y';
+        println!();
+        if !yes {
+            println!("  Nothing changed.");
+            return Ok(false);
+        }
+    }
+    let page = service.map_or("https://console.groq.com/keys", |s| s.page);
+    let known = key_setting(service).and_then(|name| std::env::var(name).ok());
+    let mut key = known
+        .filter(|k| !k.trim().is_empty())
+        .map(|k| k.trim().to_string());
+    // A saved key is tried first. When it is refused, a new one is asked for, once.
+    let mut asked = false;
+    let settings = loop {
+        if key.is_none() && key_setting(service).is_some() {
+            println!("  Get a key here: {page}");
+            asked = true;
+            let typed = read_secret("  Paste the key (nothing is shown): ").unwrap_or_default();
+            if !is_plain_key(&typed) {
+                bail!("That does not look like a key. Nothing changed.");
+            }
+            key = Some(typed);
+        }
+        println!("  Checking...");
+        match check_and_save(service, key.as_deref()) {
+            Ok(settings) => break settings,
+            Err(e) if asked || key.is_none() => bail!("{e} Nothing changed."),
+            Err(e) => {
+                println!("  {e}");
+                key = None;
+            }
+        }
+    };
+    for (name, value) in settings {
+        std::env::set_var(name, value);
+    }
+    println!("  Done. This model is used from now on.");
+    Ok(true)
+}
+
 /// `triple-m setup`: ask for the free Groq key once, check it, and save it.
 pub fn run_setup() -> Result<()> {
     let Some(path) = config_path() else {
@@ -134,16 +249,15 @@ pub fn run_setup() -> Result<()> {
     }
     print!("Checking the key with Groq... ");
     let _ = io::stdout().flush();
-    match triple_m_core::model::check_groq_key(&key) {
-        Ok(()) => println!("accepted."),
+    match check_and_save(None, Some(&key)) {
+        Ok(_) => println!("accepted."),
         Err(e) => bail!("{e} Nothing was saved."),
     }
-    save_settings(&path, &[("GROQ_API_KEY", &key)])?;
     println!("Saved in {}", path.display());
     println!("The key is only in that file in your own user folder. It is never printed or sent anywhere except Groq.");
     println!();
     println!("All set. Open a project folder and type: triple-m");
-    println!("To check everything any time, type: triple-m doctor");
+    println!("Another model: triple-m model. To check everything: triple-m doctor");
     Ok(())
 }
 

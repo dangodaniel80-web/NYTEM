@@ -725,6 +725,11 @@ fn hash_file(path: &Path) -> Result<String, CoreError> {
     Ok(to_hex(hasher.finalize().as_slice()))
 }
 
+/// The SHA-256 of a text, as hex.
+pub fn hash_text(text: &str) -> String {
+    to_hex(Sha256::digest(text.as_bytes()).as_slice())
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

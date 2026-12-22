@@ -14,5 +14,5 @@ cd examples/buggy-shop
 triple-m
 ```
 
-Then type `/charge`. It runs the tests, fixes the bugs, installs the missing package and proves the tests pass.
-Type `/fallback` afterwards to see the changes put back.
+Then type `/fix`. It runs the tests, fixes the bugs, installs the missing package and proves the tests pass.
+Type `/undo` afterwards to see the changes put back.

@@ -17,7 +17,10 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{AgentConfig, AgentEvent, MAX_AGENT_STEPS, MAX_CHANGE_STEPS};
 use triple_m_core::client_from_settings;
-use triple_m_core::proof::{run_proven, ProvenOutcome, Verdict};
+use triple_m_core::proof::{
+    find_check, measure, run_proven, ProvenOutcome, State, Verdict, PROOF_TIMEOUT,
+};
+use triple_m_core::secrets::strip_controls;
 
 /// The colour themes, as red/green/blue. The first (coral) is the logo colour and the default.
 const THEMES: &[(&str, (u8, u8, u8))] = &[
@@ -102,7 +105,7 @@ impl Control {
             if running.load(Ordering::Relaxed) {
                 stop.store(true, Ordering::Relaxed);
                 println!(
-                    "\n  stopping after the current step... (use /fallback to undo its changes)"
+                    "\n  stopping after the current step... (use /undo to put its changes back)"
                 );
             } else {
                 std::process::exit(130);
@@ -112,8 +115,8 @@ impl Control {
     }
 }
 
-const CHARGE_GOAL: &str = "Go through the project like a careful engineer. Run its tests and checks, find every real problem (failing tests, bugs, broken code, missing packages), fix each one with the smallest change, then run the tests again to prove the fixes work. Report what you found, what you changed, what you proved, and anything you could not verify.";
-const LOOK_GOAL: &str = "Go through the project like a careful reviewer, changing nothing. Run its tests and checks, find every real problem (failing tests, bugs, broken code, missing packages), and report each one with where it is and how you would fix it.";
+const FIX_GOAL: &str = "Go through the project like a careful engineer. Run its tests and checks, find every real problem (failing tests, bugs, broken code, missing packages), fix each one with the smallest change, then run the tests again to prove the fixes work. Report what you found, what you changed, what you proved, and anything you could not verify.";
+const CHECK_GOAL: &str = "Go through the project like a careful reviewer, changing nothing. Run its tests and checks, find every real problem (failing tests, bugs, broken code, missing packages), and report each one with where it is and how you would fix it.";
 
 fn rule() {
     println!(
@@ -185,7 +188,7 @@ fn logo_rows() -> Vec<String> {
 
 /// How many letters fit on a line. The panel in an editor is often narrow. No limit when the
 /// output goes to a file or another program.
-fn columns() -> usize {
+pub fn columns() -> usize {
     match size() {
         Ok((width, _)) if io::stdout().is_terminal() => usize::from(width).max(24),
         _ => usize::MAX,
@@ -194,7 +197,7 @@ fn columns() -> usize {
 
 /// Splits a line between words so that each part fits in `width`. Code, tables and other lines
 /// that start with a space or `|` are left as they are, and so is a word that is too long.
-fn fold(line: &str, width: usize) -> Vec<String> {
+pub fn fold(line: &str, width: usize) -> Vec<String> {
     if line.chars().count() <= width || line.starts_with([' ', '\t', '|']) {
         return vec![line.to_string()];
     }
@@ -214,7 +217,7 @@ fn fold(line: &str, width: usize) -> Vec<String> {
 }
 
 /// Prints text two spaces in, broken between words.
-fn say(text: &str, style: impl Fn(String) -> String) {
+pub fn say(text: &str, style: impl Fn(String) -> String) {
     for line in text.lines() {
         for part in fold(line, columns().saturating_sub(3)) {
             println!("  {}", style(part));
@@ -230,7 +233,11 @@ fn red(text: String) -> String {
     text.red().to_string()
 }
 
-fn plain(text: String) -> String {
+fn green(text: String) -> String {
+    text.green().to_string()
+}
+
+pub fn plain(text: String) -> String {
     text
 }
 
@@ -281,42 +288,120 @@ fn banner(root: &Path, mode: Mode, steps: usize) {
     println!();
 }
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("/read", "only look, change nothing"),
-    ("/ask", "look and change, asking you before each change"),
-    ("/auto", "look and change without asking"),
-    ("/steps N", "the most steps per goal"),
-    ("/snapshots", "list the saved snapshots"),
-    ("/restore ID", "show what a snapshot would put back"),
-    ("/restore ID yes", "put it back"),
-    ("/charge", "go through the whole project: find, fix, prove"),
-    ("/look", "the same, but only look and report"),
-    ("/fallback", "undo what the agent changed (asks first)"),
-    ("/status", "mode, model and what can be undone"),
-    ("/stop", "Ctrl+C stops the agent after its current step"),
-    ("/color NAME", "coral, cyan, blue, violet, green or amber"),
+/// The commands, in groups. Older names still work: see `parse_slash`.
+const COMMANDS: &[(&str, &[(&str, &str)])] = &[
     (
-        "/model",
-        "which AI model is answering, and where your code goes",
+        "Give it a job",
+        &[
+            ("/fix", "find what is broken, fix it and prove it"),
+            ("/fix src/", "the same, only in one place"),
+            ("/check", "find problems, change nothing"),
+            ("/test", "run your project's tests now, without the AI"),
+            (
+                "/review",
+                "review your own changes that are not committed yet",
+            ),
+        ],
     ),
-    ("/help", "show these lines again"),
-    ("/quit", "leave"),
+    (
+        "See and undo",
+        &[
+            ("/changes", "what the last job changed, line by line"),
+            ("/undo", "put those files back"),
+            ("/redo", "bring the agent's version back"),
+            ("/snapshots", "list the saved copies of the project"),
+            ("/restore ID", "go back to one of them"),
+        ],
+    ),
+    (
+        "How much it may do",
+        &[
+            ("/ask", "ask me before each change"),
+            ("/auto", "make changes without asking"),
+            ("/read", "only look, change nothing"),
+            ("/steps N", "the most steps for one job"),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("/model", "which AI model is used, and how to switch"),
+            ("/new", "start over: forget what we talked about"),
+            ("/status", "mode, model and project"),
+            ("/color NAME", "coral, cyan, blue, violet, green or amber"),
+            ("/quit", "leave"),
+        ],
+    ),
 ];
 
 fn help() {
-    println!();
-    println!("  {}", "Commands".bold());
-    for (name, what) in COMMANDS {
-        for (i, part) in fold(what, columns().saturating_sub(20)).iter().enumerate() {
-            let name = if i == 0 { name } else { "" };
-            println!("  {} {part}", format!("{name:<15}").bold());
+    for (title, commands) in COMMANDS {
+        println!();
+        println!("  {}", title.bold());
+        for (name, what) in *commands {
+            for (i, part) in fold(what, columns().saturating_sub(17)).iter().enumerate() {
+                let name = if i == 0 { name } else { "" };
+                println!("  {} {part}", format!("{name:<12}").with(accent()));
+            }
         }
     }
     println!();
+    println!("  Ctrl+C stops a job after its current step.");
+    println!();
+}
+
+/// The command a mistyped name was probably meant to be.
+fn nearest(typed: &str) -> Option<&'static str> {
+    let names = COMMANDS.iter().flat_map(|(_, commands)| *commands);
+    names
+        .map(|(name, _)| {
+            name.split(' ')
+                .next()
+                .unwrap_or(name)
+                .trim_start_matches('/')
+        })
+        .map(|name| (distance(typed, name), name))
+        .min()
+        .filter(|(far, name)| *far <= 2 && *far < name.len())
+        .map(|(_, name)| name)
+}
+
+/// How many letters have to be added, removed or changed to turn one word into the other.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let change = corner + usize::from(x != *y);
+            corner = row[j + 1];
+            row[j + 1] = change.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// `/test` and `triple-m test`: the same check that a receipt uses. Returns whether it passed.
+pub fn test(root: &Path, cancel: Option<&AtomicBool>) -> bool {
+    let Some(check) = find_check(root) else {
+        say("This project has no tests that I can find. You can name your own commands in checks.toml.", plain);
+        return false;
+    };
+    say(&format!("Running: {}", check.label()), grey);
+    let result = measure(root, &check, PROOF_TIMEOUT, cancel);
+    let text = format!("Result: {}", result.word());
+    let passed = result.state == State::Passed;
+    say(&text, if passed { green } else { red });
+    if matches!(result.state, State::Failed | State::TimedOut) && !result.detail.trim().is_empty() {
+        println!();
+        say(&strip_controls(&result.detail), plain);
+    }
+    passed
 }
 
 /// Waits for one key: y, n or a. Anything else is ignored. Needs a terminal.
-fn ask_key() -> char {
+pub fn ask_key() -> char {
     if !io::stdin().is_terminal() || enable_raw_mode().is_err() {
         return 'n';
     }
@@ -489,7 +574,7 @@ fn run_goal(
     client: &dyn triple_m_core::ModelClient,
     history: &mut Vec<(String, String)>,
     ctl: &Control,
-) -> Option<String> {
+) {
     println!();
     let went_auto = Cell::new(false);
     let current = *mode;
@@ -558,6 +643,9 @@ fn run_goal(
             Some(&mut approve)
         },
     );
+    if let Some(receipt) = &receipt {
+        crate::last::save(root, receipt);
+    }
     stop_ticker();
     ctl.running.store(false, Ordering::Relaxed);
     if went_auto.get() {
@@ -575,36 +663,29 @@ fn run_goal(
     // A plain answer, with no tool used, is shown as a chat message.
     if outcome.steps.is_empty() && outcome.finished {
         println!();
-        for line in triple_m_core::secrets::strip_controls(outcome.report.trim()).lines() {
+        for line in strip_controls(outcome.report.trim()).lines() {
             for part in fold(line, columns().saturating_sub(5)) {
                 println!("  {} {part}", "▌".with(accent()).bold());
             }
         }
         println!();
-        return outcome.snapshot;
+        return;
     }
 
     // A failure before the first tool step has no report to show; print the reason once.
     if outcome.steps.is_empty() && !outcome.finished {
         println!();
         let reason = outcome.note.as_deref().unwrap_or(outcome.report.trim());
-        println!(
-            "  {} {}",
-            "!".red().bold(),
-            triple_m_core::secrets::strip_controls(reason).red()
-        );
+        println!("  {} {}", "!".red().bold(), strip_controls(reason).red());
         println!();
-        return outcome.snapshot;
+        return;
     }
 
     println!();
     rule();
     println!("  {}", "What the agent says".bold().with(accent()));
     println!();
-    say(
-        &triple_m_core::secrets::strip_controls(outcome.report.trim()),
-        plain,
-    );
+    say(&strip_controls(outcome.report.trim()), plain);
     println!();
     println!(
         "  {}",
@@ -637,11 +718,12 @@ fn run_goal(
         println!();
     }
     let put_back = receipt.as_ref().is_some_and(|r| r.put_back);
-    if let Some(id) = outcome.snapshot.as_ref().filter(|_| !put_back) {
+    if receipt.is_some() && !put_back {
         println!(
-            "  {} go back with {}",
+            "  {} see it with {}, put it back with {}",
             "●".blue(),
-            format!("/restore {id} yes").bold()
+            "/changes".bold(),
+            "/undo".bold()
         );
     }
     if !outcome.finished {
@@ -649,13 +731,12 @@ fn run_goal(
             println!(
                 "  {} stopped early: {}",
                 "!".yellow().bold(),
-                triple_m_core::secrets::strip_controls(note)
+                strip_controls(note)
             );
         }
     }
     rule();
     println!();
-    outcome.snapshot
 }
 
 /// Keeps the last few exchanges, each cut short, so the next message has context.
@@ -683,6 +764,21 @@ fn read_line(prompt: &str) -> Option<String> {
     }
 }
 
+fn with_scope(goal: &str, scope: &str) -> String {
+    if scope.is_empty() {
+        goal.to_string()
+    } else {
+        format!("{goal} Only look at: {scope}.")
+    }
+}
+
+/// Shows why a command did not work. The session goes on.
+fn tell(result: Result<()>) {
+    if let Err(e) = result {
+        say(&e.to_string(), plain);
+    }
+}
+
 /// Runs the interactive session until you quit.
 pub fn run(root: PathBuf) -> Result<()> {
     if !root.is_dir() {
@@ -698,7 +794,19 @@ pub fn run(root: PathBuf) -> Result<()> {
             THEME.store(i, Ordering::Relaxed);
         }
     }
-    let client = client_from_settings(|key| std::env::var(key).ok())?;
+    let ready = || client_from_settings(|key| std::env::var(key).ok());
+    let mut client = match ready() {
+        Ok(client) => client,
+        // The first time there is no key yet: ask for it here instead of only saying so.
+        Err(e) if io::stdin().is_terminal() && !triple_m_core::model::local_only() => {
+            say(&e.to_string(), plain);
+            println!();
+            crate::setup::run_setup()?;
+            println!();
+            ready()?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let provider = client.provider().to_string();
     let mut mode = match std::env::var("TRIPLE_M_MODE")
         .map(|v| v.trim().to_ascii_lowercase())
@@ -711,7 +819,6 @@ pub fn run(root: PathBuf) -> Result<()> {
     let mut steps = 12usize;
     let mut history: Vec<(String, String)> = Vec::new();
     let ctl = Control::install();
-    let mut last_snapshot: Option<String> = None;
     banner(&root, mode, steps);
     if provider == "groq" || provider == "gemini" {
         say(
@@ -755,63 +862,50 @@ pub fn run(root: PathBuf) -> Result<()> {
         let mut job: Option<(String, bool)> = None;
         if let Some(action) = parse_slash(&line) {
             match action {
-                SlashAction::Charge { scope } => {
+                SlashAction::Fix { scope } => {
                     if mode == Mode::Read {
-                        println!(
-                            "  {}",
-                            "read-only: it will report, not fix. /ask or /auto lets it fix."
-                                .dark_grey()
+                        say(
+                            "You are in look-only mode, so it will report and not fix. /ask or /auto lets it fix.",
+                            grey,
                         );
                     }
-                    let goal = if scope.is_empty() {
-                        CHARGE_GOAL.to_string()
-                    } else {
-                        format!("{CHARGE_GOAL} Only look at: {scope}.")
-                    };
-                    job = Some((goal, false));
+                    job = Some((with_scope(FIX_GOAL, &scope), false));
                 }
-                SlashAction::Look { scope } => {
-                    let goal = if scope.is_empty() {
-                        LOOK_GOAL.to_string()
-                    } else {
-                        format!("{LOOK_GOAL} Only look at: {scope}.")
-                    };
-                    job = Some((goal, true));
+                SlashAction::Check { scope } => job = Some((with_scope(CHECK_GOAL, &scope), true)),
+                SlashAction::Test => {
+                    ctl.stop.store(false, Ordering::Relaxed);
+                    ctl.running.store(true, Ordering::Relaxed);
+                    test(&root, Some(ctl.stop.as_ref()));
+                    ctl.running.store(false, Ordering::Relaxed);
                 }
-                SlashAction::Fallback => match last_snapshot.clone() {
-                    None => println!(
-                        "  Nothing to undo from this session yet. /snapshots lists older ones."
-                    ),
-                    Some(id) => {
-                        if let Err(e) = crate::restore(&root, &id, false) {
-                            println!("  {e}");
-                        } else {
-                            print!(
-                                "  Put these files back? {} yes   {} no  ",
-                                "[y]".green().bold(),
-                                "[n]".red().bold()
-                            );
-                            let _ = io::stdout().flush();
-                            if ask_key() == 'y' {
-                                println!("{}", "yes".green());
-                                match crate::restore(&root, &id, true) {
-                                    Ok(()) => last_snapshot = None,
-                                    Err(e) => println!("  {e}"),
-                                }
-                            } else {
-                                println!("{}", "no, nothing changed".dark_grey());
-                            }
-                        }
-                    }
-                },
+                SlashAction::Review => tell(crate::run_review(&root)),
+                SlashAction::Changes => tell(crate::last::show(&root)),
+                SlashAction::Undo { back } => {
+                    tell(crate::last::step(&root, back, "/", || {
+                        print!(
+                            "  Go on? {} yes   {} no  ",
+                            "[y]".green().bold(),
+                            "[n]".red().bold()
+                        );
+                        let _ = io::stdout().flush();
+                        let yes = ask_key() == 'y';
+                        println!();
+                        yes
+                    }));
+                }
+                SlashAction::New => {
+                    history.clear();
+                    println!("  Started over. Your files are as they were.");
+                }
                 SlashAction::Status => {
                     println!("  mode      {}", mode.label());
                     println!("  model     {} ({})", client.provider(), client.model_name());
                     println!("  steps     up to {steps} per goal");
                     println!("  project   {}", root.display());
-                    match &last_snapshot {
-                        Some(id) => println!("  undo with /fallback (snapshot {id})"),
-                        None => println!("  no changes made this session"),
+                    match crate::last::load(&root) {
+                        Some(r) if !r.undone => println!("  last job  can be put back with /undo"),
+                        Some(_) => println!("  last job  was put back (/redo brings it back)"),
+                        None => println!("  last job  none yet"),
                     }
                 }
                 SlashAction::Stop => println!(
@@ -819,18 +913,24 @@ pub fn run(root: PathBuf) -> Result<()> {
                 ),
                 SlashAction::Quit => break,
                 SlashAction::Help => help(),
-                SlashAction::Model => {
-                    println!(
-                        "  Provider now answering: {} ({})",
-                        client.provider(),
-                        client.model_name()
-                    );
-                    match triple_m_core::services::service(client.provider()) {
-                        Some(service) => say(service.notice, plain),
-                        None => say(
-                            "Your messages, the files it reads and the results of its commands are sent to this free cloud provider, with credentials removed first. If it is rate-limited or struggles, a second free model takes over and you are told.",
-                            plain,
-                        ),
+                SlashAction::Model(name) => {
+                    if name.is_none() {
+                        println!("  Now: {} ({})", client.provider(), client.model_name());
+                        if triple_m_core::services::service(client.provider()).is_none() {
+                            say(
+                                "Your messages, the files it reads and the results of its commands go to this company, with credentials removed first. If it is busy, a second free model takes over and you are told.",
+                                plain,
+                            );
+                        }
+                        println!();
+                    }
+                    match crate::setup::choose_model(name.as_deref(), "/") {
+                        Ok(true) => match client_from_settings(|key| std::env::var(key).ok()) {
+                            Ok(new) => client = new,
+                            Err(e) => say(&e.to_string(), red),
+                        },
+                        Ok(false) => {}
+                        Err(e) => say(&e.to_string(), red),
                     }
                 }
                 SlashAction::SetMode(new_mode) => {
@@ -869,7 +969,10 @@ pub fn run(root: PathBuf) -> Result<()> {
                     None => println!("  Give a snapshot id. See /snapshots."),
                 },
                 SlashAction::Unknown(other) => {
-                    println!("  Unknown command /{other}. Type /help.");
+                    match nearest(&other) {
+                        Some(name) => println!("  There is no /{other}. Did you mean /{name}?"),
+                        None => println!("  There is no /{other}. Type /help for the list."),
+                    }
                 }
             }
             if job.is_none() {
@@ -883,7 +986,7 @@ pub fn run(root: PathBuf) -> Result<()> {
             steps
         };
         let mut look_mode = Mode::Read;
-        let snapshot = run_goal(
+        run_goal(
             &root,
             &line,
             if read_only { &mut look_mode } else { &mut mode },
@@ -892,9 +995,6 @@ pub fn run(root: PathBuf) -> Result<()> {
             &mut history,
             &ctl,
         );
-        if snapshot.is_some() {
-            last_snapshot = snapshot;
-        }
     }
     println!("  Goodbye.");
     Ok(())
@@ -923,14 +1023,18 @@ fn resolve_theme(name: &str) -> Option<usize> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum SlashAction {
-    Charge { scope: String },
-    Look { scope: String },
-    Fallback,
+    Fix { scope: String },
+    Check { scope: String },
+    Test,
+    Review,
+    Changes,
+    Undo { back: bool },
+    New,
     Status,
     Stop,
     Quit,
     Help,
-    Model,
+    Model(Option<String>),
     SetMode(Mode),
     Color(Option<String>),
     Steps(Option<usize>),
@@ -940,22 +1044,33 @@ enum SlashAction {
 }
 
 fn parse_slash(line: &str) -> Option<SlashAction> {
+    // These are what people type first, so they are not sent to the AI.
+    match line.trim().to_ascii_lowercase().as_str() {
+        "help" | "?" => return Some(SlashAction::Help),
+        "quit" | "exit" => return Some(SlashAction::Quit),
+        _ => {}
+    }
     let command = line.strip_prefix('/')?;
     let mut parts = command.split_whitespace();
     let name = parts.next().unwrap_or("");
     let action = match name.to_ascii_lowercase().as_str() {
-        "charge" | "go" => SlashAction::Charge {
+        "fix" | "charge" | "go" => SlashAction::Fix {
             scope: parts.collect::<Vec<_>>().join(" "),
         },
-        "look" | "scan" => SlashAction::Look {
+        "check" | "look" | "scan" => SlashAction::Check {
             scope: parts.collect::<Vec<_>>().join(" "),
         },
-        "fallback" | "back" | "undo" => SlashAction::Fallback,
+        "test" | "tests" => SlashAction::Test,
+        "review" => SlashAction::Review,
+        "changes" | "diff" => SlashAction::Changes,
+        "undo" | "fallback" | "back" => SlashAction::Undo { back: true },
+        "redo" => SlashAction::Undo { back: false },
+        "new" | "clear" => SlashAction::New,
         "status" => SlashAction::Status,
         "stop" => SlashAction::Stop,
         "quit" | "exit" | "q" => SlashAction::Quit,
-        "help" | "?" => SlashAction::Help,
-        "model" => SlashAction::Model,
+        "help" | "?" | "" => SlashAction::Help,
+        "model" | "models" => SlashAction::Model(parts.next().map(str::to_string)),
         "read" => SlashAction::SetMode(Mode::Read),
         "ask" => SlashAction::SetMode(Mode::Ask),
         "auto" => SlashAction::SetMode(Mode::Auto),
@@ -993,13 +1108,13 @@ mod tests {
         assert_eq!(parse_slash("/QUIT"), Some(SlashAction::Quit));
         assert_eq!(
             parse_slash("/Charge src/ crates/"),
-            Some(SlashAction::Charge {
+            Some(SlashAction::Fix {
                 scope: "src/ crates/".to_string()
             })
         );
         assert_eq!(
             parse_slash("/Look"),
-            Some(SlashAction::Look {
+            Some(SlashAction::Check {
                 scope: String::new()
             })
         );
@@ -1026,6 +1141,32 @@ mod tests {
             parse_slash("/nope"),
             Some(SlashAction::Unknown("nope".to_string()))
         );
+    }
+
+    #[test]
+    fn every_listed_command_exists_and_older_names_still_work() {
+        for (name, _) in COMMANDS.iter().flat_map(|(_, commands)| *commands) {
+            let action = parse_slash(name).unwrap();
+            assert!(!matches!(action, SlashAction::Unknown(_)), "{name}");
+        }
+        for (old, new) in [
+            ("/charge", "/fix"),
+            ("/look", "/check"),
+            ("/fallback", "/undo"),
+            ("/", "/help"),
+            ("exit", "/quit"),
+        ] {
+            assert_eq!(parse_slash(old), parse_slash(new), "{old}");
+        }
+        assert_eq!(parse_slash("help me fix this"), None);
+    }
+
+    #[test]
+    fn a_mistyped_command_gets_a_suggestion() {
+        assert_eq!(nearest("undoo"), Some("undo"));
+        assert_eq!(nearest("chnages"), Some("changes"));
+        assert_eq!(nearest("modle"), Some("model"));
+        assert_eq!(nearest("banana"), None);
     }
 
     #[test]

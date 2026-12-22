@@ -138,7 +138,7 @@ impl Measured {
         Some(self.passed? + self.failed?)
     }
 
-    fn word(&self) -> String {
+    pub fn word(&self) -> String {
         let count = match (self.passed, self.failed) {
             (Some(p), Some(f)) if p + f > 0 => format!(" ({p} passed, {f} failed)"),
             _ => String::new(),
