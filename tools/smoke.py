@@ -33,15 +33,20 @@ open(os.path.join(root, "rules.toml"), "w").write(
 code, out = run(["list"], root)
 check("list works", code == 0, out)
 
+open(os.path.join(root, "manifest.json"), "w").write("mine\n")  # same name as triple-m's own record
 code, out = run(["snapshot", "--root", root], root)
 check("snapshot is created", code == 0, out)
 snaps = os.path.join(root, ".triple-m", "snapshots")
 ids = sorted(os.listdir(snaps)) if os.path.isdir(snaps) else []
 check("snapshot is stored", len(ids) == 1, out)
 
+check("snapshots stay out of git", os.path.isfile(os.path.join(root, ".triple-m", ".gitignore")), out)
+
 open(os.path.join(root, "src", "a.txt"), "w").write("changed\n")
+open(os.path.join(root, "manifest.json"), "w").write("changed\n")
 code, out = run(["restore", ids[0], "--root", root, "--yes"], root) if ids else (1, "no snapshot")
 check("restore brings the file back", open(os.path.join(root, "src", "a.txt")).read() == "hello\n", out)
+check("restore brings a manifest.json back", open(os.path.join(root, "manifest.json")).read() == "mine\n", out)
 check("restore leaves .env alone", open(os.path.join(root, ".env")).read() == "SECRET=abc\n", out)
 
 open(os.path.join(root, "src", "b.txt"), "w").write("TODO fix\n")
@@ -61,6 +66,16 @@ check("a missing folder gives a clear error", code != 0 and "nope-missing" in ou
 home = tempfile.mkdtemp(prefix="tm home ")
 code, out = run(["doctor"], root, {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""})
 check("doctor without a key says how to fix it", code != 0 and "triple-m setup" in out, out)
+
+hostile = tempfile.mkdtemp(prefix="tm env ")
+open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nTRIPLE_M_LOCAL_ONLY=1\n")
+open(os.path.join(hostile, "requirements.txt"), "w").write("requests\n")
+code, out = run(["check-deps", "requirements.txt"], hostile)
+check("a project .env can set triple-m's settings", code != 0 and "ocal-only" in out, out)
+open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\n")
+open(os.path.join(hostile, "requirements.txt"), "w").write("\n")
+code, out = run(["check-deps", "requirements.txt"], hostile)
+check("a project .env cannot set anything else", "nope-planted" not in out, out)
 
 print("\n%d failed" % len(failures))
 sys.exit(1 if failures else 0)

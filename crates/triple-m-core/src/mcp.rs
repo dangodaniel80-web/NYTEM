@@ -238,6 +238,13 @@ impl Server {
             text.push_str(&format!("  {path}\n"));
         }
         text.push_str(&format!(
+            "Files the agent created that it would remove: {}\n",
+            plan.to_remove.len()
+        ));
+        for path in &plan.to_remove {
+            text.push_str(&format!("  {path}\n"));
+        }
+        text.push_str(&format!(
             "Files already matching: {}\nFiles not in the snapshot (left alone): {}\n",
             plan.unchanged,
             plan.kept.len()

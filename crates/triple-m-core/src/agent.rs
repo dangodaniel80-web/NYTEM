@@ -23,8 +23,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::actions::{
-    apply, check_mutation, is_change_tool, is_look_tool, list_files, parse_mutation, read_file,
-    Mutation, CHANGE_TOOLS, LOOK_TOOLS,
+    apply, can_prove, check_mutation, confine, is_change_tool, is_look_tool, list_files,
+    parse_mutation, read_file, Mutation, CHANGE_TOOLS, LOOK_TOOLS,
 };
 use crate::capabilities::{dependency_check_report, rules_check_report};
 use crate::explain::explain_repo;
@@ -726,19 +726,32 @@ Try another way, or finish and explain."
     }
     if state.snapshot.is_none() {
         let id = snapshot::new_id();
-        snapshot::create(root, &id, config.snapshot_limit).map_err(|e| {
+        snapshot::create_automatic(root, &id, config.snapshot_limit).map_err(|e| {
             format!("A snapshot could not be taken first ({e}), so nothing was changed.")
         })?;
         on_event(&AgentEvent::Snapshotted { id: id.clone() });
         state.snapshot = Some(id);
     }
+    let written = match &mutation {
+        Mutation::Write { path, .. } | Mutation::Replace { path, .. } => {
+            Some((path.clone(), !confine(root, path)?.exists()))
+        }
+        _ => None,
+    };
     let result = apply(root, &mutation)?;
     state.changes += 1;
+    if let (Some((path, is_new)), Some(id)) = (written, &state.snapshot) {
+        // The change is made either way: without this record a restore leaves the file in place
+        // and lists it, which is the safe side to fail on.
+        if let Err(e) = snapshot::record_created(root, id, &path, is_new) {
+            tracing::warn!("a new file was not recorded for undo: {e}");
+        }
+    }
     // A command that finished with exit code 0 is the proof. Editing or deleting files
-    // makes the work unproven. A command that failed or timed out proves nothing, so it
-    // leaves things as they were.
-    if matches!(mutation, Mutation::Run { .. }) {
-        if result.starts_with("The command finished with exit code 0") {
+    // makes the work unproven. A command that failed or timed out proves nothing, and neither
+    // does one that only looks around, such as `ls`, so those leave things as they were.
+    if let Mutation::Run { command } = &mutation {
+        if result.starts_with("The command finished with exit code 0") && can_prove(command) {
             state.unverified = false;
         }
     } else {
@@ -896,8 +909,8 @@ object; reply with only the JSON object as plain text";
                 if changes_allowed && state.unverified && !state.verify_asked && number < max_steps
                 {
                     state.verify_asked = true;
-                    let problem =
-                        "you changed files but no command has finished successfully since. Run \
+                    let problem = "you changed files but no command that checks them has finished \
+successfully since (looking at files, git and installs do not count). Run \
 the project's tests or build (or another command that proves the change works) now, fix what it \
 shows, then finish. If nothing can be run, finish and say plainly that it was not verified";
                     on_event(&AgentEvent::Invalid {
@@ -1684,7 +1697,7 @@ mod tests {
         assert!(outcome.steps[1].failed);
         assert!(outcome.steps[1]
             .observation
-            .contains("no command has finished successfully"));
+            .contains("no command that checks them has finished"));
         assert_eq!(outcome.steps[2].tool, "run_command");
     }
 
@@ -1953,5 +1966,43 @@ mod tests {
         assert!(outcome.finished, "{:?}", outcome.note);
         assert_eq!(changes, vec![("weak".to_string(), "strong".to_string())]);
         assert_eq!(client.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn looking_at_files_is_not_proof() {
+        let d = scratch();
+        let (outcome, _, _) = run_changes(
+            d.path(),
+            &[
+                r#"{"action":"write_file","path":"n.txt","content":"x"}"#,
+                r#"{"action":"run_command","command":["git","--version"]}"#,
+                FINISH,
+                FINISH,
+            ],
+            true,
+        );
+        assert_eq!(outcome.steps[2].tool, "(finish)");
+    }
+
+    #[test]
+    fn a_restore_undoes_files_the_agent_created() {
+        let d = scratch();
+        let (outcome, _, _) = run_changes(
+            d.path(),
+            &[
+                r#"{"action":"write_file","path":"./new.txt","content":"one"}"#,
+                r#"{"action":"replace_text","path":"new.txt","old":"one","new":"two"}"#,
+                FINISH,
+                FINISH,
+            ],
+            true,
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("new.txt")).unwrap(),
+            "two"
+        );
+        let plan = snapshot::restore(d.path(), &outcome.snapshot.unwrap(), true).unwrap();
+        assert_eq!(plan.to_remove, ["new.txt"]);
+        assert!(!d.path().join("new.txt").exists());
     }
 }

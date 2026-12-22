@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::actions::is_protected_name;
 use crate::capability::{Capability, CapabilityError};
+use crate::explain::split_sections;
 use crate::model::{ChatRequest, ModelClient};
 use crate::secrets::redact;
 
@@ -88,14 +90,36 @@ pub fn git_diff(root: &Path) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["diff", "HEAD"])
+        // Your own git settings must not change what comes back: an external diff tool, colours
+        // or other prefixes would make the change unreadable to the code that splits it.
+        .args(["-c", "core.quotepath=false"])
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
+        .args(["--src-prefix=a/", "--dst-prefix=b/", "HEAD"])
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git diff failed: {}", stderr.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(hide_protected(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Leaves the contents of protected files (`.env`, keys) out of a diff. Such a file is in the
+/// diff only when it was committed or added to git by mistake, which the reviewer should still
+/// see, so its name stays.
+fn hide_protected(diff: &str) -> String {
+    let mut out = String::with_capacity(diff.len());
+    for section in split_sections(diff) {
+        if section.path.split('/').any(is_protected_name) {
+            let header = section.text.lines().next().unwrap_or("");
+            out.push_str(&format!(
+                "{header}\n[contents not shown: this file can hold secrets]\n"
+            ));
+        } else {
+            out.push_str(&section.text);
+        }
+    }
+    out
 }
 
 /// The request for one review: the fixed instructions and the diff.
@@ -204,5 +228,41 @@ mod tests {
         // Not a repository, so git fails and nothing is sent either way.
         assert!(review_repo(dir.path(), &recorder).is_err());
         assert!(recorder.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn git_settings_do_not_change_the_diff_and_secret_files_stay_out() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let run = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        run(&["init", "-q"]);
+        for (key, value) in [
+            ("user.email", "t@example.org"),
+            ("user.name", "test"),
+            ("color.ui", "always"),
+            ("diff.noprefix", "true"),
+            ("diff.external", "false"),
+        ] {
+            run(&["config", key, value]);
+        }
+        std::fs::write(dir.path().join("é.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "x\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.path().join("é.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "plain words\n").unwrap();
+
+        let diff = git_diff(dir.path()).unwrap();
+        assert!(diff.contains("diff --git a/é.txt b/é.txt\n"), "{diff}");
+        assert!(diff.contains("\n+two"), "{diff}");
+        assert!(diff.contains("b/.env") && !diff.contains("plain words"));
     }
 }
