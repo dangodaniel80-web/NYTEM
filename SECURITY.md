@@ -39,6 +39,10 @@ These are used only when you choose them, in the window or in your own settings 
 `--local-only` / `TRIPLE_M_LOCAL_ONLY=1` refuses every cloud model, registry lookups and known network-fetching install commands. A model on this computer (`TRIPLE_M_PROVIDER=local`) still works: only `127.0.0.1` can be used, any proxy is bypassed, and Ollama's cloud models are refused by name. It cannot stop a program you let the agent run from using the network on its own.
 - **Installs from a hostile source.** The agent may install packages, but a command that installs from a web address, a git repository or a changed index or registry (for example `pip install --index-url http://...` or `npm install https://...`) is refused. Installing code always runs someone's code on your computer, so the agent only uses the normal registries and exact package names.
 
+## Downloads
+
+The release workflow signs each download with a GitHub build proof and checks it before publishing. The signature belongs to that build, so there is no key to keep or lose. It shows where a file was built, not that the code is free of mistakes. Downloads up to v0.2.0 have no proof. How to check one is in the README. There is no paid Apple or Microsoft certificate yet, so Windows and Mac still show a warning.
+
 ## Maintainer checklist
 
 These settings need the repo owner's GitHub account. Do them once.

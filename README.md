@@ -34,7 +34,7 @@ You need only two things. Both are free:
    - Mac (Apple chip): `triple-m-macos-arm64.tar.gz`
    - Linux: `triple-m-linux-x64.tar.gz`
 
-   Each has a `.sha256` file next to it if you want to check the download.
+   You can [check your download](#check-your-download) first. This is optional.
 2. **A free Groq key.** Create one at https://console.groq.com. No card is needed.
 
 You do **not** need Rust, Python, Node or anything else to run triple-m. Your own projects may need their tools (for example Rust to run `cargo test`), and `triple-m doctor` tells you which are present.
@@ -82,7 +82,17 @@ triple-m
 
 That opens the chat screen. Type `hello`, or tell it what to fix.
 
-**Warnings you may see:** the program is not signed yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
+### Check your download
+
+Downloads after v0.2.0 carry a free proof from GitHub that they were built from this project and not changed since. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and use the name of your file:
+
+```bash
+gh attestation verify triple-m-windows-x64.zip --repo dangodaniel80-web/triple-m
+```
+
+If this fails, do not run the file. Each download also has a `.sha256` file next to it. The proof does not remove the warnings below.
+
+**Warnings you may see:** the program is not signed with a paid Apple or Microsoft certificate yet. Windows SmartScreen may say "unrecognized app": choose **More info**, then **Run anyway**. A Mac may say it cannot check the developer; the installer clears that mark for this one file.
 
 **Making a release (maintainers):** set the version in `Cargo.toml`, then push the matching tag (for example `v0.2.0`). The `release` workflow builds all three downloads, and stops if the tag and the version differ.
 
