@@ -93,3 +93,18 @@ summary { cursor: pointer; min-height: 2rem; }
 @keyframes print { from { clip-path: inset(0 0 100% 0); } to { clip-path: inset(0); } }
 @media (prefers-reduced-motion: reduce) { #receipt.new { animation: none; } }
 @media (max-width: 52rem) { #receipt { position: static; flex-basis: 100%; } h1 { font-size: 1.7rem; } .mode { margin-left: 0; } }
+
+#folder { margin-left: 0; }
+#model-now { margin-left: auto; }
+#key-form { display: grid; gap: .6rem; }
+#key-form p, #key-form ol { margin: .2rem 0; }
+#key-form select, #key-form input[type="password"] { width: 100%; }
+.tick { display: flex; align-items: center; gap: .6rem; min-height: 2.75rem; }
+.tick input { width: 1.25rem; min-height: 1.25rem; height: 1.25rem; }
+.logo { flex: none; }
+#model-now { white-space: nowrap; }
+@media (max-width: 40rem) {
+  header { flex-wrap: wrap; }
+  #model-now, #folder { margin-left: 0; padding-left: 0; max-width: 100%; }
+  #model-now { flex-basis: 100%; min-height: 2.25rem; }
+}

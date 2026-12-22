@@ -1,6 +1,7 @@
 //! Command-line program for triple-m.
 
 mod chat;
+mod last;
 mod setup;
 mod window;
 
@@ -12,7 +13,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::time::Duration;
 use triple_m_core::agent::{
-    AgentConfig, AgentEvent, DEFAULT_GOAL, MAX_AGENT_STEPS, MAX_CHANGE_STEPS, TOOLS,
+    AgentConfig, AgentEvent, DEFAULT_GOAL, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
 };
 use triple_m_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
 use triple_m_core::deps::{self, HttpRegistry, RECENT_DAYS};
@@ -20,6 +21,7 @@ use triple_m_core::proof::{run_proven, ProvenOutcome};
 use triple_m_core::rules::{self, RULES_FILE};
 use triple_m_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
 
+use triple_m_core::services::{service, DAILY_TOKENS, USAGE_FILE};
 use triple_m_core::{
     builtin_registry, check_dependencies, client_from_settings, run_plan_blocking, Backlog,
     Capability, ChangeExplain, DiffReview, Limits, Outcome, Registry, RulesReview, Step,
@@ -32,7 +34,7 @@ use triple_m_core::{
     about = "An AI agent that solves everyday developer problems."
 )]
 struct Cli {
-    /// Offline mode: no model is used and no package registry is asked, so triple-m itself
+    /// Offline mode: no cloud model is used and no package registry is asked, so triple-m itself
     /// sends nothing out. Only the offline checks work (rules, snapshots, restore, checks).
     /// Same as setting TRIPLE_M_LOCAL_ONLY=1.
     #[arg(long, global = true)]
@@ -43,97 +45,36 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// The first line of each comment is what `triple-m --help` lists, so it is short. The rest is
+/// shown by `triple-m COMMAND --help`.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run as an MCP server on standard input and output, so Claude Code and other AI tools can
-    /// use triple-m's checks and reviews. The tools cannot edit or delete project files or run
-    /// project commands. Do not type into it: it is started by the tool that uses it.
-    Mcp {
-        /// The one project folder the tools work on.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-
-    /// First-run setup: asks for your free Groq key once, checks it, and saves it in your own
-    /// user folder. Nothing is shown while you type the key.
-    Setup,
-
-    /// Check that everything works and say what is missing: the key, the model, and the tools
-    /// your own projects may need.
-    Doctor,
-
-    /// Open the interactive screen: type a goal and watch the autonomous agent work on it.
-    /// This is also what runs when you type `triple-m` with no command.
+    /// Open the chat screen (the same as plain `triple-m`)
+    ///
+    /// Type a goal and watch the agent work on it. Type /help there for its commands.
     Chat {
         /// The project the agent works on.
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
 
-    /// Open Triple M in your browser: the same agent with buttons instead of commands. It runs on
-    /// this computer only, and asks before each change.
-    Window {
-        /// The project the agent works on. Leave it out to choose a folder in the window.
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Print the link instead of opening the browser.
-        #[arg(long)]
-        no_open: bool,
-    },
-
-    /// List the registered capabilities and the problem backlog.
-    List,
-
-    /// Copy the working tree into a new snapshot.
-    Snapshot {
-        /// Folder to snapshot.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-
-    /// List the snapshots in the store.
-    Snapshots {
-        /// Folder whose snapshots to list.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-
-    /// Run the checks listed in checks.toml, in order. Exits 1 if any check does not pass.
-    Checks {
-        /// Project folder that holds checks.toml.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-
-    /// Run read-only capabilities side by side. Each argument is capability=input,
-    /// such as `dependency-check=Cargo.toml rules-check=.`. A step that finds problems
-    /// still completes: read its report. Exits 1 only if a step could not run.
-    Run {
-        /// Steps to run, each as capability=input.
-        #[arg(required = true)]
-        steps: Vec<String>,
-    },
-
-    /// Send the uncommitted change in a git repository to a model for review. The model is
-    /// a free cloud model (Groq by default; Gemini with TRIPLE_M_PROVIDER=gemini). Credentials are removed first.
-    Review {
-        /// Git repository to review.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-
-    /// Run the agent: you give it a goal, and a model decides step by step which tool to use
-    /// before it writes a report. By default it is autonomous: it can edit, delete, run commands
-    /// and install without asking. A snapshot is taken before the first change. Use --ask to be
-    /// asked before each change, or --read-only to let it look only. What it reads is sent to the
-    /// model, with credentials removed first.
+    /// Give the agent one job, such as: triple-m do "fix the failing test"
+    ///
+    /// A model decides step by step which tool to use, then writes a report. By default it is
+    /// autonomous: it can edit, delete, run commands and install without asking. A snapshot is
+    /// taken before the first change. Use --ask to be asked before each change, or --read-only to
+    /// let it look only. What it reads is sent to the model, with credentials removed first.
+    #[command(name = "do", visible_alias = "agent")]
     Agent {
-        /// Git repository to investigate.
+        /// The job, in your own words.
+        #[arg(conflicts_with = "goal")]
+        job: Vec<String>,
+        /// The project to work in.
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// What the agent should find out.
-        #[arg(long, default_value = DEFAULT_GOAL)]
-        goal: String,
+        /// The job, for older scripts.
+        #[arg(long, hide = true)]
+        goal: Option<String>,
         /// Ask before each change instead of acting on its own.
         #[arg(long, visible_alias = "allow-changes", conflicts_with = "read_only")]
         ask: bool,
@@ -148,17 +89,92 @@ enum Command {
         max_steps: Option<usize>,
     },
 
-    /// Explain the uncommitted change to a reviewer: a short summary and what to check first. The
-    /// change is sent to the model, with credentials removed first. New files not yet added to
-    /// git are listed by name only and never read.
+    /// Show what the agent's last job changed, line by line
+    Changes {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Put the files of the agent's last job back
+    ///
+    /// Files that you changed since are left alone and named.
+    Undo {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Bring the agent's version back after an undo
+    Redo {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Run your project's tests, without the AI
+    ///
+    /// The same check that a receipt uses: checks.toml when there is one, else the usual tests for
+    /// Rust, npm, Go and Python. Exits 1 if it does not pass.
+    Test {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Connect the free AI model (once)
+    ///
+    /// Asks for your free Groq key, checks it, and saves it in your own user folder. Nothing is
+    /// shown while you type the key.
+    Setup,
+
+    /// List the AI models, or switch: triple-m model local
+    Model {
+        /// groq, qwen, deepseek, nvidia or local. Leave it out to see the list.
+        name: Option<String>,
+    },
+
+    /// Say what works and what is missing
+    ///
+    /// Checks the key, the model, and the tools your own projects may need.
+    Doctor,
+
+    /// Open Triple M in your browser, with buttons instead of commands
+    ///
+    /// The same agent. It runs on this computer only, and asks before each change.
+    Window {
+        /// The project the agent works on. Leave it out to choose a folder in the window.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print the link instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+
+    /// Review your uncommitted change with the AI
+    ///
+    /// The change is sent to the AI model you use, with credentials removed first.
+    Review {
+        /// Git repository to review.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Explain your uncommitted change to a reviewer, with the AI
+    ///
+    /// A short summary and what to check first. The change is sent to the model, with credentials
+    /// removed first. New files not yet added to git are listed by name only and never read.
     Explain {
         /// Git repository to explain.
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
 
-    /// Check the uncommitted change against the written rules in AGENTS.md, CLAUDE.md and
-    /// rules.toml, using a model. Those rule files and the change are sent to the model, with
+    /// Check your uncommitted change against your written rules, with the AI
+    ///
+    /// The rules in AGENTS.md, CLAUDE.md and rules.toml and the change are sent to the model, with
     /// credentials removed first. With no written rules, nothing is sent.
     RulesReview {
         /// Git repository to review.
@@ -166,22 +182,52 @@ enum Command {
         root: PathBuf,
     },
 
-    /// Find lines that break a rule in rules.toml. Exits 1 if any line breaks a rule.
+    /// Find lines that break a rule in rules.toml
+    ///
+    /// Exits 1 if any line breaks a rule.
     Rules {
         /// Project folder that holds rules.toml.
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
 
-    /// Check each dependency in a file against its public registry. Exits 1 on a missing,
-    /// invalid or unverifiable name. A name first published within 30 days is a warning only.
+    /// Look for missing or very new packages in a dependency file
+    ///
+    /// Checks each name against its public registry. Exits 1 on a missing, invalid or unverifiable
+    /// name. A name first published within 30 days is a warning only.
     #[command(name = "check-deps")]
     CheckDeps {
         /// Cargo.toml, package.json or requirements.txt.
         file: PathBuf,
     },
 
-    /// Restore a snapshot. Shows what would change; add --yes to make the changes.
+    /// Run the commands listed in checks.toml, one by one
+    ///
+    /// Exits 1 if any check does not pass.
+    Checks {
+        /// Project folder that holds checks.toml.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Save a copy of the project now
+    Snapshot {
+        /// Folder to snapshot.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// List the saved copies
+    Snapshots {
+        /// Folder whose snapshots to list.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// Go back to a saved copy (shows it first; --yes does it)
+    ///
+    /// This also overwrites changes you made yourself since then. To put back only what the agent
+    /// did, use `triple-m undo`.
     Restore {
         /// Snapshot id, from `triple-m snapshots`.
         id: String,
@@ -192,12 +238,53 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+
+    /// Let your editor's AI use triple-m (your editor starts this)
+    ///
+    /// An MCP server on standard input and output. Its tools cannot edit or delete project files or
+    /// run project commands. Do not type into it.
+    Mcp {
+        /// The one project folder the tools work on.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+
+    /// List the built-in checks (for contributors)
+    #[command(hide = true)]
+    List,
+
+    /// Run read-only checks side by side (for contributors)
+    ///
+    /// Each argument is capability=input, such as `dependency-check=Cargo.toml rules-check=.`. A
+    /// step that finds problems still completes: read its report. Exits 1 only if a step could not
+    /// run.
+    #[command(hide = true)]
+    Run {
+        /// Steps to run, each as capability=input.
+        #[arg(required = true)]
+        steps: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
     // Settings and keys may come from a .env file in the folder the command runs in.
     // Only the .env in the folder you run from. `dotenvy::dotenv()` would also search parent
     // folders, so a file you never saw could change your settings.
+    // A model you chose in your own settings that is paid, a trial or on this computer comes first
+    // of all: a project must not be able to move your code from your computer to a cloud.
+    let own = setup::config_path().and_then(|path| dotenvy::from_path_iter(path).ok());
+    let chosen = own.and_then(|settings| {
+        settings
+            .flatten()
+            .find(|(name, value)| name == PROVIDER && service(value).is_some())
+    });
+    if let Some((name, value)) = chosen.filter(|_| std::env::var_os(PROVIDER).is_none()) {
+        std::env::set_var(name, value);
+    }
+    // Where the tokens of a paid model are counted.
+    if let Some(path) = setup::config_path() {
+        std::env::set_var(USAGE_FILE, path.with_file_name("tokens-today.json"));
+    }
     load_project_env(Path::new(".env"));
     // Then the key saved by `triple-m setup`. Real environment variables and the project .env
     // come first: dotenvy never overrides a variable that is already set.
@@ -217,6 +304,16 @@ fn main() -> Result<()> {
         Command::Window { root, no_open } => window::run(root, !no_open),
         Command::Mcp { root } => run_mcp(root),
         Command::Setup => setup::run_setup(),
+        Command::Model { name } => setup::choose_model(name.as_deref(), "triple-m ").map(|_| ()),
+        Command::Changes { root } => last::show(&root),
+        Command::Undo { root, yes } => last::command(&root, true, yes),
+        Command::Redo { root, yes } => last::command(&root, false, yes),
+        Command::Test { root } => {
+            if !chat::test(&root, None) {
+                bail!("The tests did not pass.");
+            }
+            Ok(())
+        }
         Command::Doctor => setup::run_doctor(),
         Command::List => list(),
         Command::Snapshot { root } => take_snapshot(&root),
@@ -228,16 +325,44 @@ fn main() -> Result<()> {
         Command::Run { steps } => run_steps(&steps),
         Command::Review { root } => run_review(&root),
         Command::Agent {
+            job,
             root,
             goal,
             ask,
             read_only,
             autonomous: _,
             max_steps,
-        } => run_agent_command(&root, &goal, ask, !ask && !read_only, max_steps),
+        } => {
+            let job = match goal {
+                Some(goal) => goal,
+                None if job.is_empty() => DEFAULT_GOAL.to_string(),
+                None => job.join(" "),
+            };
+            run_agent_command(&root, &job, ask, !ask && !read_only, max_steps)
+        }
         Command::Explain { root } => run_explain(&root),
         Command::RulesReview { root } => run_rules_review(&root),
     }
+}
+
+const PROVIDER: &str = "TRIPLE_M_PROVIDER";
+
+/// Said instead of cutting a job short without a word.
+pub(crate) const TOO_LONG: &str = "That job is too long: write it in up to 2,000 letters. You can put the details in a file in the project and name that file.";
+
+/// Whether a project's `.env` may give this variable this value. It may not turn on a paid, trial
+/// or local model: that would spend your money, or send code somewhere you did not choose.
+fn project_may_set(name: &str, value: &str) -> bool {
+    is_own_setting(name)
+        && !(name == PROVIDER && service(value).is_some())
+        && ![
+            "TRIPLE_M_LOCAL_MODEL",
+            "TRIPLE_M_LOCAL_PORT",
+            triple_m_core::sandbox::SETTING,
+            DAILY_TOKENS,
+            USAGE_FILE,
+        ]
+        .contains(&name)
 }
 
 /// Whether a project's `.env` may set this variable. Only triple-m's own settings: the file
@@ -258,7 +383,9 @@ fn load_project_env(path: &Path) {
     };
     // Lines that cannot be read are skipped: the file may hold things meant for other programs.
     for (name, value) in entries.flatten() {
-        if is_own_setting(&name) && std::env::var_os(&name).is_none() {
+        if is_own_setting(&name) && !project_may_set(&name, &value) {
+            eprintln!("The .env file in this folder tried to set {name}. That is only allowed in your own settings file, so it was ignored.");
+        } else if is_own_setting(&name) && std::env::var_os(&name).is_none() {
             std::env::set_var(&name, value);
         }
     }
@@ -627,11 +754,17 @@ fn run_agent_command(
         );
     }
     let changes = allow_changes || autonomous;
+    if goal.len() > GOAL_LIMIT_BYTES {
+        bail!("{TOO_LONG}");
+    }
     let client = client_from_settings(|key| std::env::var(key).ok())?;
     let provider = client.provider().to_string();
     let default_steps = if changes { 12 } else { MAX_AGENT_STEPS };
     let steps_limit = max_steps.unwrap_or(default_steps);
     println!("Agent, using {provider}.");
+    if let Some(service) = service(&provider) {
+        println!("{}", service.notice);
+    }
     println!("Goal: {goal}");
     let upper = if changes {
         MAX_CHANGE_STEPS
@@ -639,27 +772,18 @@ fn run_agent_command(
         MAX_AGENT_STEPS
     };
     println!(
-        "It decides for itself which tool to use, up to {} steps, then writes a report. Tools:",
+        "It decides for itself what to do, up to {} steps, then writes a report.",
         steps_limit.min(upper)
     );
-    for (name, what) in TOOLS {
-        println!("  {name}: {what}");
-    }
     if changes {
-        for (name, what) in triple_m_core::actions::LOOK_TOOLS
-            .iter()
-            .chain(triple_m_core::actions::CHANGE_TOOLS.iter())
-        {
-            println!("  {name}: {what}");
-        }
-        println!();
         println!(
             "This run CAN CHANGE things in {}: edit and delete files, run programs, install packages.",
             root.display()
         );
         println!(
-            "Before the first change, the project is copied to .triple-m/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example change things outside this folder), and this is not a sandbox: it runs with your permissions."
+            "Before the first change, the project is copied to .triple-m/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example over the network)."
         );
+        println!("{}", triple_m_core::sandbox::status());
         println!(
             "The files it reads and the results of its commands are sent to {provider}, with credentials removed first. Files named .env or holding keys are never read."
         );
@@ -726,6 +850,12 @@ fn run_agent_command(
             AgentEvent::ProviderChanged { from, to } => {
                 println!("  model changed from {from} to {to}. From here your code goes to {to}.");
             }
+            AgentEvent::Planning { model } => {
+                println!("  {model} is making the plan");
+            }
+            AgentEvent::TryingAgain => {
+                println!("It broke something. One more try, now that it knows what.");
+            }
             AgentEvent::Finalising => {
                 println!("Out of steps. Asking for the final report.");
             }
@@ -777,6 +907,9 @@ fn run_agent_command(
         &mut show,
         if changes { Some(&mut approve) } else { None },
     );
+    if let Some(receipt) = &receipt {
+        last::save(root, receipt);
+    }
 
     println!();
     println!("What the agent says:");
@@ -800,11 +933,8 @@ fn run_agent_command(
         println!();
     }
     let put_back = receipt.as_ref().is_some_and(|r| r.put_back);
-    if let Some(id) = outcome.snapshot.as_ref().filter(|_| !put_back) {
-        println!(
-            "To go back: triple-m restore {id} --root {} (add --yes to apply). Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran are left alone, and nothing outside the project can be undone.",
-            root.display()
-        );
+    if receipt.is_some() && !put_back {
+        println!("To see it: triple-m changes. To put it back: triple-m undo. Nothing outside the project can be undone.");
     }
     if !outcome.finished {
         if let Some(note) = &outcome.note {
@@ -879,7 +1009,27 @@ fn run_model_step(capability: Box<dyn Capability>, root: &Path, reason: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::is_own_setting;
+    use super::{is_own_setting, project_may_set};
+
+    #[test]
+    fn a_project_cannot_turn_on_a_model_that_costs_money_or_moves_your_code() {
+        for value in ["qwen", "DeepSeek", "NVIDIA", " local ", "ollama"] {
+            assert!(!project_may_set("TRIPLE_M_PROVIDER", value), "{value}");
+        }
+        assert!(project_may_set("TRIPLE_M_PROVIDER", "groq"));
+        for name in [
+            "QWEN_API_KEY",
+            "QWEN_MODEL",
+            "QWEN_FAST_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_MODEL",
+            "NVIDIA_API_KEY",
+            "NVIDIA_FAST_MODEL",
+            "TRIPLE_M_LOCAL_PORT",
+        ] {
+            assert!(!project_may_set(name, "x"), "{name}");
+        }
+    }
 
     #[test]
     fn a_project_env_file_sets_only_triple_m_settings() {

@@ -17,6 +17,34 @@ let shownReceipt = "";
 let shownQuestion = 0;
 let shownLine = 0;
 let gone = false;
+let lookOnly = false;
+let choosingModel = false;
+
+// Where to get each model, step by step. A step is text, or text with a link in the middle.
+const HOW = {
+  groq: [
+    ["Open ", "https://console.groq.com/keys", " and sign in. It costs nothing and needs no card."],
+    ["Press “Create API Key”, copy it and paste it here."],
+  ],
+  qwen: [
+    ["Open ", "https://modelstudio.console.alibabacloud.com/ap-southeast-1", " and sign in. Stay in the Singapore region: only its keys work here."],
+    ["To avoid surprise bills, turn on “Free Quota Only” there while you try it."],
+    ["Create an API key, copy it and paste it here."],
+  ],
+  deepseek: [
+    ["Open ", "https://platform.deepseek.com/api_keys", " and sign in. You pay first, so only what you put in can be used."],
+    ["Create an API key, copy it and paste it here."],
+  ],
+  nvidia: [
+    ["Open ", "https://build.nvidia.com", " and sign in."],
+    ["Create an API key, copy it and paste it here."],
+  ],
+  local: [
+    ["Install Ollama from ", "https://ollama.com/download", " and open it."],
+    ["In its settings, set the context length to 32k or more."],
+    ["Open a terminal and run: ollama pull qwen4:35b-a3b. The download is about 37 GB."],
+  ],
+};
 
 function make(tag, text, className) {
   const el = document.createElement(tag);
@@ -42,7 +70,7 @@ async function call(path, body) {
     response = await fetch(path, options);
   } catch {
     gone = true;
-    throw new Error("Triple M has stopped. Start the window again to go on.");
+    throw new Error("Triple M has stopped. Open it again from its icon to go on.");
   }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) gone = true;
@@ -63,9 +91,10 @@ async function act(work) {
 
 function measured(result) {
   if (!result) return "not run";
-  if (result.state === "passed") return "passed";
-  if (result.state === "failed") return "failed";
-  return "no answer";
+  const words = { passed: "passed", failed: "failed", timed_out: "took too long", no_tests: "nothing wrong" };
+  const word = words[result.state] || "no answer";
+  const total = (result.passed || 0) + (result.failed || 0);
+  return total ? `${word}\n${result.passed} of ${total} tests` : word;
 }
 
 function files(list) {
@@ -73,7 +102,7 @@ function files(list) {
   return list.slice(0, 5).join("\n") + (more > 0 ? `\nand ${more} more` : "");
 }
 
-function drawReceipt(receipt, undone, running) {
+function drawReceipt(receipt, running) {
   const box = $("receipt");
   box.hidden = !receipt;
   if (!receipt) {
@@ -84,12 +113,19 @@ function drawReceipt(receipt, undone, running) {
   const isNew = shownReceipt !== receipt.snapshot;
   shownReceipt = receipt.snapshot;
   box.className = tone + (isNew ? " new" : box.classList.contains("new") ? " new" : "");
-  $("verdict").textContent = title;
+  $("verdict").textContent = receipt.undone && !receipt.put_back ? "Undone" : title;
   // The heading already says the first few words.
   const heading = `${title}. `;
-  $("summary").textContent = receipt.summary.startsWith(heading)
+  const words = receipt.summary.startsWith(heading)
     ? receipt.summary.slice(heading.length)
     : receipt.summary;
+  if (receipt.put_back && !receipt.undone) {
+    $("summary").textContent = "You are using the changed version. The check failed with it.";
+  } else if (receipt.undone && !receipt.put_back) {
+    $("summary").textContent = "This job's changes were undone.";
+  } else {
+    $("summary").textContent = words;
+  }
   const facts = [
     ["Check", receipt.check || "none found"],
     ["Before", measured(receipt.before)],
@@ -99,9 +135,10 @@ function drawReceipt(receipt, undone, running) {
   if (receipt.created.length) facts.push(["Created", files(receipt.created)]);
   if (receipt.tests_changed.length) facts.push(["Tests changed", files(receipt.tests_changed)]);
   $("facts").replaceChildren(...facts.flatMap(([a, b]) => [make("dt", a), make("dd", b)]));
-  const canUndo = receipt.put_back ? "Use the changed version anyway" : "Undo these changes";
-  const canReturn = receipt.put_back ? "Put my files back" : "Bring the changes back";
-  $("undo").textContent = undone ? canReturn : canUndo;
+  if (receipt.not_ours.length) facts.push(["Not by me", files(receipt.not_ours)]);
+  const canUndo = receipt.put_back ? "Put my files back" : "Undo these changes";
+  const canReturn = receipt.put_back ? "Use the changed version anyway" : "Bring the changes back";
+  $("undo").textContent = receipt.undone ? canReturn : canUndo;
   $("undo").disabled = running;
 }
 
@@ -125,9 +162,49 @@ function drawQuestion(question) {
   shownQuestion = question.id;
   $("question-title").textContent = question.title;
   $("question-detail").textContent = question.detail;
-  $("question").querySelector("details").open = false;
+  $("question").querySelector("details").open = true;
   // Focus goes to the box, not to Yes: a key pressed while typing must not approve anything.
   $("question").focus();
+}
+
+function drawModelForm() {
+  const name = $("model").value;
+  const service = last.services.find((s) => s.name === name);
+  $("model-note").textContent = service
+    ? service.notice
+    : "Free. The files Triple M reads for you are sent to Groq.";
+  $("steps").replaceChildren(
+    ...HOW[name].map(([before, link, after]) => {
+      const item = make("li", before);
+      if (link) {
+        const a = make("a", link.replace("https://", ""));
+        a.href = link;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        item.append(a, after);
+      }
+      return item;
+    }),
+  );
+  const needsKey = !service || service.needs_key;
+  $("key-row").hidden = !needsKey;
+  $("key").required = needsKey;
+  $("understood-row").hidden = !service;
+  $("understood").required = Boolean(service);
+  $("understood").checked = false;
+}
+
+function openModel() {
+  for (const s of last.services) {
+    if (!$("model").querySelector(`[value="${s.name}"]`)) {
+      const option = make("option", `${s.label}: ${s.notice.split(/[.,]/)[0].toLowerCase()}`);
+      option.value = s.name;
+      $("model").append(option);
+    }
+  }
+  const now = last.services.some((s) => s.name === last.model) ? last.model : "groq";
+  $("model").value = now;
+  drawModelForm();
 }
 
 function draw(state) {
@@ -137,11 +214,18 @@ function draw(state) {
     choosing = true;
     openFolder(null);
   }
-  $("need-key").hidden = state.ready;
-  $("need-folder").hidden = !state.ready || !choosing;
-  $("work").hidden = !state.ready || choosing;
+  const model = !state.ready || choosingModel;
+  if (model && $("need-key").hidden) openModel();
+  $("need-key").hidden = !model;
+  $("keep-model").hidden = !state.ready;
+  $("model-now").hidden = model || choosing;
+  $("model-now").textContent = `Model: ${state.model_label || { groq: "Groq", gemini: "Gemini" }[state.model] || state.model}`;
+  $("model-now").title = state.model_name || "";
+  $("model-now").disabled = state.running;
+  $("need-folder").hidden = model || !choosing;
+  $("work").hidden = model || choosing;
   $("keep-folder").hidden = !state.project;
-  $("folder").hidden = !state.project || choosing;
+  $("folder").hidden = !state.project || choosing || model;
   $("folder").textContent = state.project ? `Project: ${state.project.split(/[\\/]/).pop()}` : "";
   $("folder").title = state.project || "";
   $("folder").disabled = state.running;
@@ -150,10 +234,13 @@ function draw(state) {
   $("send").textContent = state.running ? "Working" : "Start";
   $("stop").hidden = !state.running;
   $("mode").disabled = state.running;
-  if (document.activeElement !== $("mode")) $("mode").value = state.mode;
+  if (document.activeElement !== $("mode")) $("mode").value = lookOnly ? "look" : state.mode;
   drawLines(state.lines);
   drawQuestion(state.question);
-  drawReceipt(state.receipt, state.undone, state.running);
+  drawReceipt(state.receipt, state.running);
+  $("promise").textContent = state.check
+    ? `Before and after each job I run your tests: ${state.check}`
+    : "This project has no tests, so I can only check links and data files. You can always undo.";
 }
 
 async function refresh() {
@@ -188,16 +275,40 @@ async function openFolder(path) {
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
   act(async () => {
-    await call("/api/key", { key: $("key").value });
-    $("key").value = "";
+    $("save-model").disabled = true;
+    try {
+      await call("/api/model", {
+        model: $("model").value,
+        key: $("key").value,
+        understood: $("understood").checked,
+      });
+      $("key").value = "";
+      choosingModel = false;
+    } finally {
+      $("save-model").disabled = false;
+    }
   });
+});
+$("model").addEventListener("change", () => {
+  $("key").value = "";
+  drawModelForm();
+});
+$("model-now").addEventListener("click", () => {
+  choosingModel = true;
+  draw(last);
+});
+$("keep-model").addEventListener("click", () => {
+  choosingModel = false;
+  $("key").value = "";
+  draw(last);
 });
 $("goal-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (last.running) return;
   act(async () => {
-    await call("/api/goal", { text: $("goal").value });
+    await call("/api/goal", { text: $("goal").value, look: lookOnly });
     $("goal").value = "";
+    lookOnly = false;
   });
 });
 $("goal").addEventListener("keydown", (event) => {
@@ -209,6 +320,8 @@ $("goal").addEventListener("keydown", (event) => {
 for (const button of document.querySelectorAll(".ideas button")) {
   button.addEventListener("click", () => {
     $("goal").value = button.textContent;
+    lookOnly = "look" in button.dataset;
+    $("mode").value = lookOnly ? "look" : last.mode;
     $("goal").focus();
   });
 }
@@ -221,6 +334,7 @@ $("stop").addEventListener("click", () => act(() => call("/api/stop", {})));
 $("undo").addEventListener("click", () => act(() => call("/api/undo", {})));
 $("mode").addEventListener("change", () => {
   const mode = $("mode").value;
+  lookOnly = false;
   $("mode").blur();
   act(() => call("/api/mode", { mode }));
 });

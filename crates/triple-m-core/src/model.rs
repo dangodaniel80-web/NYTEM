@@ -1,7 +1,7 @@
 //! Model clients: the language models that review code.
 //!
 //! Free cloud providers sit behind one trait: Groq's free tier and Google's Gemini free tier.
-//! Anthropic is paid and refused in this build. There is no local model server.
+//! Services that must be chosen on purpose (paid, trial, or on this computer) are in `services`.
 //! Keys are read from the environment only, and are never printed or logged.
 
 use std::collections::HashMap;
@@ -58,6 +58,15 @@ pub trait ModelClient: Send + Sync {
     /// The model name in use, for display. Empty when a client does not say.
     fn model_name(&self) -> &str {
         ""
+    }
+    /// The stronger model that makes the plan, when a quicker one does the steps. `None` means
+    /// that one model does everything.
+    fn planner(&self) -> Option<&str> {
+        None
+    }
+    /// Asks the model that `planner` names.
+    fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
+        self.complete(request)
     }
     /// Called when the model keeps giving unusable replies. A client that has a stronger model
     /// to fall back on switches to it and returns true.
@@ -150,7 +159,7 @@ impl ModelClient for GroqClient {
 }
 
 /// Retries transient HTTP 503 overload responses briefly before failing.
-fn send_with_503_retry(
+pub(crate) fn send_with_503_retry(
     payload: &Value,
     retry_delay: std::time::Duration,
     send: &mut impl FnMut(&Value) -> Result<(u16, String), CoreError>,
@@ -169,7 +178,7 @@ fn send_with_503_retry(
 }
 
 /// Parses an OpenAI-style reply and rejects empty/whitespace-only completions.
-fn parse_non_empty_openai_reply(
+pub(crate) fn parse_non_empty_openai_reply(
     provider: &str,
     text: &str,
     empty_message: &str,
@@ -361,7 +370,7 @@ pub fn is_daily_limit(message: &str) -> bool {
 const DAILY_TAG: &str = "(daily limit)";
 
 /// The tag for a 429 whose reply says the limit is per day.
-fn daily_tag(body: &str) -> &'static str {
+pub(crate) fn daily_tag(body: &str) -> &'static str {
     let lower = body.to_ascii_lowercase();
     if ["per day", "(tpd)", "(rpd)", "daily"]
         .iter()
@@ -373,7 +382,7 @@ fn daily_tag(body: &str) -> &'static str {
     }
 }
 
-fn json_error_excerpt(body: &str) -> String {
+pub(crate) fn json_error_excerpt(body: &str) -> String {
     let extracted = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
@@ -429,16 +438,23 @@ impl AnthropicClient {
 /// The HTTP agent for model calls. Uses the same TLS roots as the dependency check, so a
 /// TLS-inspecting proxy works when `SSL_CERT_FILE` is set.
 fn agent(_url: &str) -> Result<ureq::Agent, CoreError> {
-    agent_with_limit(std::time::Duration::from_secs(150))
+    agent_with_limit(std::time::Duration::from_secs(150), false)
 }
 
-fn agent_with_limit(limit: std::time::Duration) -> Result<ureq::Agent, CoreError> {
-    let builder = ureq::Agent::config_builder()
+/// `direct` goes around any proxy, for an address on this computer.
+pub(crate) fn agent_with_limit(
+    limit: std::time::Duration,
+    direct: bool,
+) -> Result<ureq::Agent, CoreError> {
+    let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         // Without limits a stalled service would leave the screen silent forever.
         .timeout_connect(Some(std::time::Duration::from_secs(20)))
         .timeout_global(Some(limit))
         .tls_config(crate::deps::tls_from_env()?);
+    if direct {
+        builder = builder.proxy(None);
+    }
     Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
@@ -648,6 +664,15 @@ impl ModelClient for FallbackClient {
         self.call(|c| c.complete_json(request))
     }
 
+    fn planner(&self) -> Option<&str> {
+        self.current().planner()
+    }
+
+    fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
+        // Not worth changing models for: the work goes on without a plan.
+        self.current().plan(request)
+    }
+
     fn escalate(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.cloud.is_some() && !self.on_cloud.swap(true, Ordering::SeqCst) {
@@ -714,10 +739,10 @@ fn make_gemini(get: &dyn Fn(&str) -> Option<String>) -> Result<GeminiClient, Cor
     ))
 }
 
-/// Picks the model. This build is free-only and cloud-only: Groq's free tier (the default) or
-/// Gemini's free tier. `auto` uses Groq first and a second free model when the first is
+/// Picks the model. The default is a free cloud one: Groq's free tier or Gemini's. A paid, trial
+/// or local one (see `services`) is used only when `TRIPLE_M_PROVIDER` names it. `auto` uses Groq first and a second free model when the first is
 /// rate-limited or keeps giving unusable replies: Gemini if it is set up, otherwise a second
-/// Groq model. Anthropic is paid, so choosing it is refused.
+/// Groq model.
 pub fn client_from_settings(
     raw: impl Fn(&str) -> Option<String>,
 ) -> Result<Box<dyn ModelClient>, CoreError> {
@@ -731,15 +756,20 @@ pub fn client_from_settings(
             )
         })
         .unwrap_or(false);
-    if local_only_on {
-        return Err(CoreError::Setting(
-            "Local-only mode is on, so no model is used and nothing is sent out. The offline checks (rules, snapshots, restore) still work. Turn local-only off (TRIPLE_M_LOCAL_ONLY=0) to use a model.".to_string(),
-        ));
-    }
     let provider = get("TRIPLE_M_PROVIDER")
         .unwrap_or_else(|| "auto".to_string())
         .trim()
         .to_ascii_lowercase();
+    let chosen = crate::services::service(&provider);
+    if local_only_on && chosen.is_none_or(|s| s.name != "local") {
+        return Err(CoreError::Setting(
+            "Local-only mode is on, so no cloud model is used and nothing is sent out. The offline checks (rules, snapshots, restore) still work. Use a model on this computer (TRIPLE_M_PROVIDER=local), or turn local-only off (TRIPLE_M_LOCAL_ONLY=0).".to_string(),
+        ));
+    }
+    if let Some(service) = chosen {
+        let client = crate::services::ServiceClient::from_settings(service, &get)?;
+        return Ok(Box::new(client));
+    }
     // The models run on the provider's computers, so this computer's size does not matter.
     // TRIPLE_M_POWER picks how strong: high (largest), balanced (default) or low (lightest).
     // It only matters for Groq, so a wrong value is only an error when Groq is used.
@@ -797,14 +827,11 @@ pub fn client_from_settings(
         }
         "groq" => Ok(Box::new(make_groq(&get, &groq_model()?)?)),
         "gemini" => Ok(Box::new(make_gemini(&get)?)),
-        "ollama" => Err(CoreError::Setting(
-            "Ollama is not supported. Use TRIPLE_M_PROVIDER=groq, gemini or auto (all free).".to_string(),
-        )),
         "anthropic" => Err(CoreError::Setting(
-            "Anthropic is disabled in this build because it is paid. Use TRIPLE_M_PROVIDER=groq, gemini or auto, or leave it blank.".to_string(),
+            "Anthropic is disabled in this build. Use TRIPLE_M_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
         )),
         other => Err(CoreError::Setting(format!(
-            "TRIPLE_M_PROVIDER '{other}' is not known: use auto, groq or gemini"
+            "TRIPLE_M_PROVIDER '{other}' is not known: use auto, groq, gemini, qwen, deepseek, nvidia or local"
         ))),
     }
 }
@@ -961,11 +988,37 @@ mod tests {
     }
 
     #[test]
-    fn ollama_is_not_supported() {
-        let err = client_from_settings(env(&[("TRIPLE_M_PROVIDER", "ollama")]))
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("not supported"), "{err}");
+    fn a_paid_trial_or_local_model_is_only_used_when_it_is_named() {
+        let keys = [
+            ("QWEN_API_KEY", "k"),
+            ("DEEPSEEK_API_KEY", "k"),
+            ("NVIDIA_API_KEY", "k"),
+        ];
+        // With only those keys set, `auto` asks for a free one instead.
+        assert!(client_from_settings(env(&keys)).is_err());
+        for name in ["qwen", "deepseek", "nvidia", "local"] {
+            let mut settings = keys.to_vec();
+            settings.push(("TRIPLE_M_PROVIDER", name));
+            assert_eq!(
+                client_from_settings(env(&settings)).unwrap().provider(),
+                name
+            );
+        }
+        // Offline mode allows the one on this computer, and nothing else.
+        for (name, allowed) in [
+            ("qwen", false),
+            ("deepseek", false),
+            ("nvidia", false),
+            ("local", true),
+        ] {
+            let mut settings = keys.to_vec();
+            settings.extend([("TRIPLE_M_PROVIDER", name), ("TRIPLE_M_LOCAL_ONLY", "1")]);
+            assert_eq!(
+                client_from_settings(env(&settings)).is_ok(),
+                allowed,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1080,7 +1133,7 @@ mod tests {
     fn a_service_that_never_answers_ends_in_an_error_not_a_hang() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let client = agent_with_limit(std::time::Duration::from_millis(700)).unwrap();
+        let client = agent_with_limit(std::time::Duration::from_millis(700), false).unwrap();
         let started = std::time::Instant::now();
         let result = client.get(&url).call();
         assert!(result.is_err());

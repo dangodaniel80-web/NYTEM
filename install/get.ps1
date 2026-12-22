@@ -1,0 +1,33 @@
+# Installs triple-m for the terminal with one line, in PowerShell on Windows:
+#   irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.ps1 | iex
+# It downloads the latest release, checks that it arrived whole, and runs the installer inside it.
+# No admin, no icon. Read it first: it is short.
+
+# In a block of its own, so it leaves no settings behind in your PowerShell window.
+& {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $file = 'triple-m-windows-x64.zip'
+    $from = 'https://github.com/dangodaniel80-web/triple-m/releases/latest/download'
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('triple-m-' + [Guid]::NewGuid())
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    try {
+        $zip = Join-Path $temp $file
+        Write-Host "Downloading $file"
+        Invoke-WebRequest -UseBasicParsing "$from/$file" -OutFile $zip
+        Invoke-WebRequest -UseBasicParsing "$from/$file.sha256" -OutFile "$zip.sha256"
+        $wanted = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].TrimStart('\')
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $wanted) {
+            throw 'The download is damaged, so nothing was installed. Try again.'
+        }
+        Expand-Archive $zip -DestinationPath $temp
+        $script = Join-Path $temp 'triple-m\install.ps1'
+        $extra = @()
+        # The first release had no icon, and no switch for it.
+        if ((Get-Content $script -Raw) -match 'NoIcon') { $extra = @('-NoIcon') }
+        powershell -NoProfile -ExecutionPolicy Bypass -File $script @extra
+        if ($LASTEXITCODE -ne 0) { throw 'The installer did not finish.' }
+    } finally {
+        Remove-Item -Recurse -Force $temp
+    }
+}
