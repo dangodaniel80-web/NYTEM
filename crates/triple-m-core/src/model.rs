@@ -158,15 +158,15 @@ impl ModelClient for GroqClient {
     }
 }
 
-/// Retries transient HTTP 503 overload responses briefly before failing.
-pub(crate) fn send_with_503_retry(
+/// Retries passing HTTP 502 (gateway fault), 503 (overload) and 504 (too slow) replies briefly.
+pub(crate) fn send_with_busy_retry(
     payload: &Value,
     retry_delay: std::time::Duration,
     send: &mut impl FnMut(&Value) -> Result<(u16, String), CoreError>,
 ) -> Result<(u16, String), CoreError> {
     for attempt in 0..=2 {
         let (status, text) = send(payload)?;
-        if status == 503 && attempt < 2 {
+        if matches!(status, 502..=504) && attempt < 2 {
             if !retry_delay.is_zero() {
                 std::thread::sleep(retry_delay);
             }
@@ -175,6 +175,24 @@ pub(crate) fn send_with_503_retry(
         return Ok((status, text));
     }
     unreachable!()
+}
+
+/// GPT-OSS models sometimes write their whole answer at the end of the hidden reasoning and leave
+/// the reply empty. This finds that answer: one JSON object with an "action", as the last thing
+/// there. A plan that only mentions an action, with text after it, is not an answer.
+fn action_in_reasoning(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let message = value.pointer("/choices/0/message")?;
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    if !content.trim().is_empty() {
+        return None;
+    }
+    let reasoning = message.get("reasoning")?.as_str()?.trim();
+    reasoning.match_indices('{').find_map(|(at, _)| {
+        let answer: Value = serde_json::from_str(&reasoning[at..]).ok()?;
+        answer.get("action")?.as_str()?;
+        Some(reasoning[at..].to_string())
+    })
 }
 
 /// Parses an OpenAI-style reply and rejects empty/whitespace-only completions.
@@ -218,21 +236,22 @@ fn groq_chat_with(
     mut send: impl FnMut(&Value) -> Result<(u16, String), CoreError>,
 ) -> Result<String, CoreError> {
     let mut body = openai_body(model, request);
-    if json_mode {
-        body["response_format"] = json!({"type": "json_object"});
+    let gpt_oss = model.starts_with("openai/gpt-oss");
+    if json_mode && gpt_oss {
         // Agent steps are short decisions: a long hidden "thinking" pass can use up the
-        // whole answer and leave it empty.
-        if model.starts_with("openai/gpt-oss") {
-            body["reasoning_effort"] = json!("low");
-        }
+        // whole answer and leave it empty. JSON mode is left out, because in real use it refused
+        // most of these models' answers, and each refusal costs one of the day's free requests.
+        body["reasoning_effort"] = json!("low");
+    } else if json_mode {
+        body["response_format"] = json!({"type": "json_object"});
     }
-    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    let (mut status, mut text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && text.contains("json_validate_failed") {
         // JSON mode could not produce an answer: ask again in plain mode.
         if let Some(object) = body.as_object_mut() {
             object.remove("response_format");
         }
-        (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+        (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     }
     if status == 400 {
         if let Some(reply) = recover_function_call(&text) {
@@ -244,6 +263,11 @@ fn groq_chat_with(
             provider: "groq".into(),
             message: groq_error_message(status, &text),
         });
+    }
+    if json_mode {
+        if let Some(action) = action_in_reasoning(&text) {
+            return Ok(action);
+        }
     }
     parse_non_empty_openai_reply(
         "groq",
@@ -322,20 +346,20 @@ fn gemini_chat_with(
         body["response_format"] = json!({"type": "json_object"});
         body["reasoning_effort"] = json!("low");
     }
-    let (mut status, mut text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+    let (mut status, mut text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
     if json_mode && status == 400 && !is_gemini_key_error(&text) {
         if body.get("reasoning_effort").is_some() && is_thinking_unsupported(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+            (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
         }
         if status == 400 && !is_gemini_key_error(&text) {
             if let Some(object) = body.as_object_mut() {
                 object.remove("response_format");
                 object.remove("reasoning_effort");
             }
-            (status, text) = send_with_503_retry(&body, retry_delay, &mut send)?;
+            (status, text) = send_with_busy_retry(&body, retry_delay, &mut send)?;
         }
     }
     if status != 200 {
@@ -407,7 +431,7 @@ pub fn gemini_error_message(status: u16, body: &str) -> String {
         401 | 403 => "Gemini did not accept the key. Check GEMINI_API_KEY in your .env file.",
         404 => "Gemini does not know that model. Check GEMINI_MODEL against the model list in Google AI Studio.",
         429 => "Gemini's free tier limit was reached. Wait a minute and try again.",
-        503 => "Gemini is temporarily busy (high demand). Wait a moment and try again, or try another GEMINI_MODEL.",
+        502..=504 => "Gemini is temporarily busy (high demand). Wait a moment and try again, or try another GEMINI_MODEL.",
         _ => "Gemini could not answer.",
     };
     let tag = if status == 429 {
@@ -536,7 +560,7 @@ pub fn groq_error_message(status: u16, body: &str) -> String {
         401 | 403 => "Groq did not accept the key. Check GROQ_API_KEY in your .env file.",
         413 => "The request was too large for Groq's free tier. Review a smaller change.",
         429 => "Groq's free tier limit was reached. Wait a minute and try again, or review a smaller change.",
-        503 => "Groq is temporarily busy (high demand). Wait a moment and try again.",
+        502..=504 => "Groq is temporarily busy (high demand). Wait a moment and try again.",
         _ => "Groq could not answer.",
     };
     let tag = if status == 429 { daily_tag(body) } else { "" };
@@ -569,6 +593,8 @@ pub struct FallbackClient {
     local: Box<dyn ModelClient>,
     cloud: Option<Box<dyn ModelClient>>,
     on_cloud: std::sync::atomic::AtomicBool,
+    /// A stronger model that only makes the plan, while the main one does the steps.
+    planner: Option<Box<dyn ModelClient>>,
 }
 
 impl FallbackClient {
@@ -577,7 +603,13 @@ impl FallbackClient {
             local,
             cloud,
             on_cloud: std::sync::atomic::AtomicBool::new(false),
+            planner: None,
         }
+    }
+
+    pub fn with_planner(mut self, planner: Option<Box<dyn ModelClient>>) -> Self {
+        self.planner = planner;
+        self
     }
 
     fn current(&self) -> &dyn ModelClient {
@@ -665,12 +697,19 @@ impl ModelClient for FallbackClient {
     }
 
     fn planner(&self) -> Option<&str> {
-        self.current().planner()
+        let on_cloud = self.on_cloud.load(std::sync::atomic::Ordering::SeqCst);
+        match &self.planner {
+            Some(planner) if !on_cloud => Some(planner.model_name()),
+            _ => self.current().planner(),
+        }
     }
 
     fn plan(&self, request: &ChatRequest) -> Result<String, CoreError> {
         // Not worth changing models for: the work goes on without a plan.
-        self.current().plan(request)
+        match &self.planner {
+            Some(planner) => planner.complete(request),
+            None => self.current().plan(request),
+        }
     }
 
     fn escalate(&self) -> bool {
@@ -791,6 +830,16 @@ pub fn client_from_settings(
             .map(|m| m.trim().to_string())
             .unwrap_or_else(|| by_power.to_string()))
     };
+    // With no choice of your own, the biggest free Groq model plans and the default one works. Each
+    // has its own daily limit. Someone who names a model or a power level gets just that.
+    let normal =
+        get("GROQ_MODEL").is_none() && groq_model().ok().as_deref() == Some(DEFAULT_GROQ_MODEL);
+    let second = || {
+        make_groq(&get, BACKUP_GROQ_MODEL)
+            .ok()
+            .filter(|_| normal)
+            .map(|g| Box::new(g) as Box<dyn ModelClient>)
+    };
     match provider.as_str() {
         "auto" => {
             let primary: Box<dyn ModelClient> = match groq_model().and_then(|m| make_groq(&get, &m)) {
@@ -823,9 +872,16 @@ pub fn client_from_settings(
                         .map(|g| Box::new(g) as Box<dyn ModelClient>)
                 }
             };
-            Ok(Box::new(FallbackClient::new(primary, backup)))
+            Ok(Box::new(
+                FallbackClient::new(primary, backup).with_planner(second()),
+            ))
         }
-        "groq" => Ok(Box::new(make_groq(&get, &groq_model()?)?)),
+        "groq" => {
+            let main = Box::new(make_groq(&get, &groq_model()?)?);
+            Ok(Box::new(
+                FallbackClient::new(main, None).with_planner(second()),
+            ))
+        }
         "gemini" => Ok(Box::new(make_gemini(&get)?)),
         "anthropic" => Err(CoreError::Setting(
             "Anthropic is disabled in this build. Use TRIPLE_M_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
@@ -1474,5 +1530,62 @@ mod tests {
         let err = broken_backup.complete(&ask()).unwrap_err().to_string();
         assert!(err.contains("did not accept the key"), "{err}");
         assert_eq!(broken_backup.provider(), "a");
+    }
+
+    #[test]
+    fn an_answer_left_in_the_reasoning_is_found() {
+        // The shape GPT-OSS 120B returned on Groq: an empty reply, and the answer in "reasoning".
+        let reply = |content: &str, reasoning: &str| {
+            json!({"choices": [{"message": {"content": content, "reasoning": reasoning}}]})
+                .to_string()
+        };
+        let ask = |body: String| {
+            groq_chat_with(
+                BACKUP_GROQ_MODEL,
+                &request(),
+                true,
+                std::time::Duration::ZERO,
+                |sent| {
+                    assert!(sent.get("response_format").is_none());
+                    assert_eq!(sent["reasoning_effort"], "low");
+                    Ok((200, body.clone()))
+                },
+            )
+        };
+        let action = r#"{"action":"read_file","input":"{a}.txt"}"#;
+        let found = ask(reply("", &format!("We need {{x}} first.{action}")));
+        assert_eq!(found.unwrap(), action);
+        assert_eq!(ask(reply("answer", action)).unwrap(), "answer");
+        for not_an_answer in [
+            "Just thinking.",
+            r#"Maybe {"action":"x"} or not."#,
+            r#"{"a":1}"#,
+        ] {
+            assert!(ask(reply("", not_an_answer)).is_err(), "{not_an_answer}");
+        }
+    }
+
+    #[test]
+    fn the_biggest_free_groq_model_plans_unless_a_model_was_chosen() {
+        let planner = |more: &[(&'static str, &'static str)]| {
+            let mut all = vec![("GROQ_API_KEY", "k")];
+            all.extend_from_slice(more);
+            let client = client_from_settings(env(&all)).unwrap();
+            client.planner().map(str::to_string)
+        };
+        let big = Some(BACKUP_GROQ_MODEL.to_string());
+        assert_eq!(planner(&[]), big);
+        assert_eq!(planner(&[("TRIPLE_M_PROVIDER", "groq")]), big);
+        // A plan never goes to Google just because a Gemini key is there.
+        let gemini = [("GEMINI_API_KEY", "g"), ("GEMINI_MODEL", "m")];
+        assert_eq!(planner(&gemini), big);
+        for chosen in [
+            ("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+            ("TRIPLE_M_POWER", "high"),
+            ("TRIPLE_M_POWER", "low"),
+        ] {
+            assert_eq!(planner(&[chosen]), None, "{chosen:?}");
+            assert_eq!(planner(&[("TRIPLE_M_PROVIDER", "groq"), chosen]), None);
+        }
     }
 }

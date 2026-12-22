@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::error::CoreError;
 use crate::model::{
     agent_with_limit, daily_tag, json_error_excerpt, openai_body, parse_non_empty_openai_reply,
-    send_with_503_retry, ChatRequest, ModelClient,
+    send_with_busy_retry, ChatRequest, ModelClient,
 };
 
 /// The most one reply may hold, hidden thinking included. This is what bounds the cost of a call.
@@ -446,7 +446,7 @@ impl ServiceClient {
             }
             body["response_format"] = json!({"type": "json_object"});
         }
-        let (mut status, mut text) = send_with_503_retry(&body, delay, &mut send)?;
+        let (mut status, mut text) = send_with_busy_retry(&body, delay, &mut send)?;
         // Not every model takes both extras. Leave out the one named, or else both.
         for _ in 0..2 {
             if !step || !matches!(status, 400 | 422) {
@@ -477,7 +477,7 @@ impl ServiceClient {
             if fields.len() == before {
                 break;
             }
-            (status, text) = send_with_503_retry(&body, delay, &mut send)?;
+            (status, text) = send_with_busy_retry(&body, delay, &mut send)?;
         }
         if status == 200 {
             Ok(text)
@@ -499,10 +499,11 @@ impl ServiceClient {
             match status {
                 401 | 403 => format!("{label} did not accept the key, or your account may not use '{model}'. Check {key}."),
                 404 if self.is_local() => format!("'{model}' is not on this computer yet. Run: ollama pull {model}"),
-                404 => format!("{label} does not know the model '{model}'. Check {}.", self.setting_of(model)),
+                404 | 410 => format!("{label} does not offer the model '{model}' to your key. It may be retired. Check {}.", self.setting_of(model)),
                 // These words are what the agent looks for to wait and try again.
                 429 => format!("{label}: the limit was reached. Wait a minute and try again."),
-                503 => format!("{label} is temporarily busy. Wait a moment and try again."),
+                // 202 is NVIDIA's "not ready in time": it holds no answer.
+                202 | 502..=504 => format!("{label} is temporarily busy. Wait a moment and try again."),
                 _ => format!("{label} could not answer."),
             }
         };
@@ -851,5 +852,25 @@ mod tests {
         assert!(tried[0]["reasoning_effort"].is_null() && tried[1]["thinking"].is_null());
         let empty = c.explain("deepseek-flash", 402, "Insufficient Balance");
         assert!(empty.contains("no credit left"), "{empty}");
+    }
+
+    #[test]
+    fn a_passing_gateway_fault_is_tried_again() {
+        // Seen in real use with NVIDIA: one 502, then normal answers.
+        let c = client("nvidia", &[("NVIDIA_API_KEY", "k")]).unwrap();
+        let mut calls = 0;
+        let reply = c.chat_with("m", &request(), true, Duration::ZERO, |_| {
+            calls += 1;
+            Ok(match calls {
+                1 => (502, r#"{"title":"Bad Gateway"}"#.into()),
+                _ => (200, "fine".into()),
+            })
+        });
+        assert_eq!((reply.unwrap().as_str(), calls), ("fine", 2));
+        for status in [202, 502, 503, 504] {
+            let message = c.explain("m", status, "");
+            assert!(crate::model::is_temporary_overload(&message), "{message}");
+        }
+        assert!(c.explain("m", 410, "").contains("retired"));
     }
 }

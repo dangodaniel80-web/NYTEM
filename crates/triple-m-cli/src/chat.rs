@@ -16,7 +16,8 @@ use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{
-    AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
+    AgentConfig, AgentEvent, DEFAULT_CHANGE_STEPS, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
+    MAX_CHANGE_STEPS,
 };
 use triple_m_core::client_from_settings;
 use triple_m_core::proof::{
@@ -828,7 +829,7 @@ pub fn run(root: PathBuf) -> Result<()> {
         Ok("read") => Mode::Read,
         _ => Mode::Auto,
     };
-    let mut steps = 12usize;
+    let mut steps = DEFAULT_CHANGE_STEPS;
     let mut history: Vec<(String, String)> = Vec::new();
     let ctl = Control::install();
     banner(&root, mode, steps);

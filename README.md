@@ -123,7 +123,7 @@ triple-m starts with a free cloud model, and nothing costs money unless you turn
 
 | Name | Model | Cost | Where your code goes |
 |---|---|---|---|
-| `groq` | Groq (or Gemini) | Free | Groq or Google |
+| `groq` | Qwen3.8-27B starts, GPT-OSS 120B plans or takes over, both on Groq. Gemini is the backup if you set it up | Free | Groq (or Google) |
 | `local` | `qwen4:35b-a3b` with [Ollama](https://ollama.com) | Free | Stays on your computer |
 | `qwen` | Qwen4 Max plans, Qwen4 35B does the steps | **Paid** | Alibaba Cloud |
 | `deepseek` | DeepSeek V4 Pro plans, V4.1 Flash does the steps | **Paid** | DeepSeek, which keeps data in China |
