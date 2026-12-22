@@ -5,6 +5,10 @@
 //! Keys are read from the environment only, and are never printed or logged.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -173,6 +177,82 @@ fn is_dropped_connection(message: &str) -> bool {
     .any(|w| lower.contains(w))
 }
 
+/// Whether the service did not answer in time.
+pub(crate) fn is_timeout(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("timeout: ")
+}
+
+thread_local! {
+    /// Set while this thread works for a person who can press stop.
+    static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work`. While it runs, a wait for a model on this thread ends as soon as `stop` is set.
+pub(crate) fn stoppable<T>(stop: Option<Arc<AtomicBool>>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            STOP.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(STOP.with(|s| s.replace(stop)));
+    work()
+}
+
+pub(crate) fn stop_asked() -> bool {
+    STOP.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    })
+}
+
+/// Sleeps, but not after a stop.
+pub(crate) fn pause(time: Duration) {
+    let until = Instant::now() + time;
+    while !stop_asked() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(STOP_CHECK));
+    }
+}
+
+/// How often a wait looks whether it should stop.
+const STOP_CHECK: Duration = Duration::from_millis(50);
+
+/// Sends a request. A request on its way cannot be called back, so it runs on a thread of its own:
+/// after a stop its answer is no longer waited for, and `None` comes back.
+pub(crate) fn unless_stopped<T: Send + 'static>(
+    send: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if STOP.with(|s| s.borrow().is_none()) {
+        return Some(send());
+    }
+    if stop_asked() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _ = tx.send(send());
+    });
+    loop {
+        match rx.recv_timeout(STOP_CHECK) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Timeout) if stop_asked() => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => match thread.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => return None,
+            },
+        }
+    }
+}
+
+pub(crate) const STOPPED: &str = "stopped by you";
+
 /// Tries once more after a dropped connection.
 /// Retries passing HTTP 502 (gateway fault), 503 (overload) and 504 (too slow) replies briefly.
 pub(crate) fn send_with_busy_retry(
@@ -183,14 +263,14 @@ pub(crate) fn send_with_busy_retry(
     for attempt in 0..=2 {
         let (status, text) = match send(payload) {
             Err(e) if attempt == 0 && is_dropped_connection(&e.to_string()) => {
-                std::thread::sleep(retry_delay);
+                pause(retry_delay);
                 continue;
             }
             other => other?,
         };
         if matches!(status, 502..=504) && attempt < 2 {
             if !retry_delay.is_zero() {
-                std::thread::sleep(retry_delay);
+                pause(retry_delay);
             }
             continue;
         }
@@ -521,15 +601,15 @@ fn post(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let response = request
-        .send(body.to_string())
-        .map_err(|e| fail(e.to_string()))?;
-    let status = response.status().as_u16();
-    let text = response
-        .into_body()
-        .read_to_string()
-        .map_err(|e| fail(e.to_string()))?;
-    Ok((status, text))
+    let body = body.to_string();
+    unless_stopped(move || {
+        let response = request.send(body).map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        let text = response.into_body().read_to_string();
+        Ok((status, text.map_err(|e| e.to_string())?))
+    })
+    .unwrap_or_else(|| Err(STOPPED.to_string()))
+    .map_err(fail)
 }
 
 /// Checks a Groq key by asking Groq for its model list, which uses none of the free token
@@ -652,7 +732,7 @@ impl FallbackClient {
         match run(self.current()) {
             Ok(reply) => Ok(reply),
             Err(err) => {
-                if self.cloud.is_none() {
+                if self.cloud.is_none() || stop_asked() {
                     return Err(err);
                 }
                 // A rate limit or temporary overload on one free model is not a reason to stay on

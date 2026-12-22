@@ -91,7 +91,7 @@ impl Mode {
     }
 }
 
-/// Lets Ctrl+C stop the agent after its current step, instead of killing the program.
+/// Lets Ctrl+C stop the agent, instead of killing the program.
 struct Control {
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -106,10 +106,10 @@ impl Control {
         let (stop, running) = (ctl.stop.clone(), ctl.running.clone());
         let _ = ctrlc::set_handler(move || {
             if running.load(Ordering::Relaxed) {
-                stop.store(true, Ordering::Relaxed);
-                println!(
-                    "\n  stopping after the current step... (use /undo to put its changes back)"
-                );
+                // Said once, however often it is pressed.
+                if !stop.swap(true, Ordering::Relaxed) {
+                    println!("\n  stopping... (use /undo to put its changes back)");
+                }
             } else {
                 std::process::exit(130);
             }
@@ -349,7 +349,7 @@ fn help() {
         }
     }
     println!();
-    println!("  Ctrl+C stops a job after its current step.");
+    println!("  Ctrl+C stops a job.");
     println!();
 }
 
@@ -926,7 +926,11 @@ pub fn run(root: PathBuf) -> Result<()> {
                 }
                 SlashAction::Status => {
                     println!("  mode      {}", mode.label());
-                    println!("  model     {} ({})", client.provider(), client.model_name());
+                    println!(
+                        "  model     {} ({})",
+                        client.provider(),
+                        client.model_name()
+                    );
                     println!("  steps     up to {steps} per goal");
                     println!("  project   {}", root.display());
                     let get = |key: &str| std::env::var(key).ok();
@@ -948,7 +952,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                     }
                 }
                 SlashAction::Stop => println!(
-                    "  Nothing is running. While the agent works, press Ctrl+C to stop it after its current step."
+                    "  Nothing is running. While the agent works, press Ctrl+C to stop it."
                 ),
                 SlashAction::Quit => break,
                 SlashAction::Help => help(),
@@ -1013,12 +1017,10 @@ pub fn run(root: PathBuf) -> Result<()> {
                     }
                     None => println!("  Give a snapshot id. See /snapshots."),
                 },
-                SlashAction::Unknown(other) => {
-                    match nearest(&other) {
-                        Some(name) => println!("  There is no /{other}. Did you mean /{name}?"),
-                        None => println!("  There is no /{other}. Type /help for the list."),
-                    }
-                }
+                SlashAction::Unknown(other) => match nearest(&other) {
+                    Some(name) => println!("  There is no /{other}. Did you mean /{name}?"),
+                    None => println!("  There is no /{other}. Type /help for the list."),
+                },
             }
             if job.is_none() {
                 continue;
