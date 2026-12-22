@@ -17,7 +17,6 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -205,7 +204,7 @@ pub struct AgentConfig {
     pub conversation: String,
     /// The snapshot of an earlier run that this one goes on from. Undo then covers both.
     pub continues: Option<String>,
-    /// Set this to true to stop the run before its next step. The run then reports what it did.
+    /// Set this to true to stop the run: a wait for the model ends at once. The run then reports what it did.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -783,7 +782,7 @@ fn call_model(
                     on_event(&AgentEvent::Waiting {
                         seconds: config.retry_wait.as_secs(),
                     });
-                    thread::sleep(config.retry_wait);
+                    crate::model::pause(config.retry_wait);
                     continue;
                 }
                 return Err(message);
@@ -806,6 +805,25 @@ fn short_reason(text: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// What a run that the person stopped comes back with.
+fn stopped_outcome(
+    steps: Vec<StepLog>,
+    model_calls: usize,
+    credentials_removed: usize,
+    state: ChangeState,
+) -> AgentOutcome {
+    AgentOutcome {
+        report: stopped_report(&steps),
+        steps,
+        finished: false,
+        model_calls,
+        credentials_removed,
+        note: Some("stopped by you".to_string()),
+        snapshot: state.snapshot,
+        changes: state.changes,
+    }
 }
 
 fn stopped_report(steps: &[StepLog]) -> String {
@@ -1002,6 +1020,19 @@ pub fn run_agent_with(
     client: &dyn ModelClient,
     config: &AgentConfig,
     on_event: &mut dyn FnMut(&AgentEvent),
+    approver: Option<Approver<'_>>,
+) -> AgentOutcome {
+    crate::model::stoppable(config.cancel.clone(), || {
+        run_steps(root, goal, client, config, on_event, approver)
+    })
+}
+
+fn run_steps(
+    root: &Path,
+    goal: &str,
+    client: &dyn ModelClient,
+    config: &AgentConfig,
+    on_event: &mut dyn FnMut(&AgentEvent),
     mut approver: Option<Approver<'_>>,
 ) -> AgentOutcome {
     let changes_allowed = approver.is_some();
@@ -1059,17 +1090,7 @@ pub fn run_agent_with(
     let mut failures = 0;
     for number in 1..=max_steps {
         if config.cancelled() {
-            let note = "stopped by you before its next step";
-            return AgentOutcome {
-                report: stopped_report(&steps),
-                steps,
-                finished: false,
-                model_calls: calls,
-                credentials_removed: removed,
-                note: Some(note.to_string()),
-                snapshot: state.snapshot,
-                changes: state.changes,
-            };
+            return stopped_outcome(steps, calls, removed, state);
         }
         // Asked each time, because another model may have taken over.
         let room = room(client);
@@ -1101,6 +1122,9 @@ pub fn run_agent_with(
         }
         let reply = match reply_result {
             Ok(reply) => reply,
+            Err(_) if config.cancelled() => {
+                return stopped_outcome(steps, calls, removed, state);
+            }
             // Some services reject a reply the model wrote as a function call. That is an
             // unusable reply, not a failed run: tell the model and let it try again.
             Err(message)
@@ -1291,6 +1315,9 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                             );
                             continue;
                         }
+                        Err(_) if config.cancelled() => {
+                            return stopped_outcome(steps, calls, removed, state);
+                        }
                         // The plan is a help, not a must. It is asked for again at the next edit.
                         Err(e) => tracing::warn!("no plan: {e}"),
                     }
@@ -1430,6 +1457,9 @@ object as described."
         }
     }
 
+    if config.cancelled() {
+        return stopped_outcome(steps, calls, removed, state);
+    }
     // Out of steps: ask once for the report.
     on_event(&AgentEvent::Finalising);
     // A model may believe it made the changes it only planned, so it is told, and so is the person.
@@ -1491,6 +1521,7 @@ object as described."
                 changes: state.changes,
             }
         }
+        Err(_) if config.cancelled() => stopped_outcome(steps, calls, removed, state),
         Err(message) => AgentOutcome {
             report: fallback_report(&steps, &message),
             steps,
@@ -1602,6 +1633,41 @@ mod tests {
         assert!(!out.finished);
         assert_eq!(out.model_calls, 0);
         assert!(out.report.contains("You stopped the run"));
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_the_model() {
+        /// Asks a service that takes ten seconds to answer.
+        struct Slow(Arc<AtomicBool>);
+        impl ModelClient for Slow {
+            fn provider(&self) -> &str {
+                "slow"
+            }
+            fn complete(&self, _: &ChatRequest) -> Result<String, crate::error::CoreError> {
+                let stop = self.0.clone();
+                let answer = crate::model::unless_stopped(move || {
+                    stop.store(true, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_secs(10));
+                    "late".to_string()
+                });
+                answer.ok_or(crate::error::CoreError::Model {
+                    provider: "slow".into(),
+                    message: crate::model::STOPPED.into(),
+                })
+            }
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let cfg = AgentConfig {
+            cancel: Some(flag.clone()),
+            ..fast()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let slow = Slow(flag);
+        let out = run_agent_with(dir.path(), "look around", &slow, &cfg, &mut |_| {}, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(out.note.as_deref(), Some("stopped by you"));
+        assert!(!crate::model::stop_asked(), "the next run is not stopped");
     }
 
     fn fast() -> AgentConfig {
