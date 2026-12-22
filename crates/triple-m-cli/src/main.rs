@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use std::time::Duration;
 use triple_m_core::agent::{
-    AgentConfig, AgentEvent, DEFAULT_GOAL, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
+    AgentConfig, AgentEvent, DEFAULT_GOAL, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
 };
 use triple_m_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
 use triple_m_core::deps::{self, HttpRegistry, RECENT_DAYS};
@@ -21,7 +21,7 @@ use triple_m_core::proof::{run_proven, ProvenOutcome};
 use triple_m_core::rules::{self, RULES_FILE};
 use triple_m_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
 
-use triple_m_core::services::service;
+use triple_m_core::services::{service, DAILY_TOKENS, USAGE_FILE};
 use triple_m_core::{
     builtin_registry, check_dependencies, client_from_settings, run_plan_blocking, Backlog,
     Capability, ChangeExplain, DiffReview, Limits, Outcome, Registry, RulesReview, Step,
@@ -281,6 +281,10 @@ fn main() -> Result<()> {
     if let Some((name, value)) = chosen.filter(|_| std::env::var_os(PROVIDER).is_none()) {
         std::env::set_var(name, value);
     }
+    // Where the tokens of a paid model are counted.
+    if let Some(path) = setup::config_path() {
+        std::env::set_var(USAGE_FILE, path.with_file_name("tokens-today.json"));
+    }
     load_project_env(Path::new(".env"));
     // Then the key saved by `triple-m setup`. Real environment variables and the project .env
     // come first: dotenvy never overrides a variable that is already set.
@@ -343,12 +347,22 @@ fn main() -> Result<()> {
 
 const PROVIDER: &str = "TRIPLE_M_PROVIDER";
 
+/// Said instead of cutting a job short without a word.
+pub(crate) const TOO_LONG: &str = "That job is too long: write it in up to 2,000 letters. You can put the details in a file in the project and name that file.";
+
 /// Whether a project's `.env` may give this variable this value. It may not turn on a paid, trial
 /// or local model: that would spend your money, or send code somewhere you did not choose.
 fn project_may_set(name: &str, value: &str) -> bool {
     is_own_setting(name)
         && !(name == PROVIDER && service(value).is_some())
-        && !["TRIPLE_M_LOCAL_MODEL", "TRIPLE_M_LOCAL_PORT"].contains(&name)
+        && ![
+            "TRIPLE_M_LOCAL_MODEL",
+            "TRIPLE_M_LOCAL_PORT",
+            triple_m_core::sandbox::SETTING,
+            DAILY_TOKENS,
+            USAGE_FILE,
+        ]
+        .contains(&name)
 }
 
 /// Whether a project's `.env` may set this variable. Only triple-m's own settings: the file
@@ -740,6 +754,9 @@ fn run_agent_command(
         );
     }
     let changes = allow_changes || autonomous;
+    if goal.len() > GOAL_LIMIT_BYTES {
+        bail!("{TOO_LONG}");
+    }
     let client = client_from_settings(|key| std::env::var(key).ok())?;
     let provider = client.provider().to_string();
     let default_steps = if changes { 12 } else { MAX_AGENT_STEPS };
@@ -764,8 +781,9 @@ fn run_agent_command(
             root.display()
         );
         println!(
-            "Before the first change, the project is copied to .triple-m/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example change things outside this folder), and this is not a sandbox: it runs with your permissions."
+            "Before the first change, the project is copied to .triple-m/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example over the network)."
         );
+        println!("{}", triple_m_core::sandbox::status());
         println!(
             "The files it reads and the results of its commands are sent to {provider}, with credentials removed first. Files named .env or holding keys are never read."
         );
@@ -831,6 +849,9 @@ fn run_agent_command(
             }
             AgentEvent::ProviderChanged { from, to } => {
                 println!("  model changed from {from} to {to}. From here your code goes to {to}.");
+            }
+            AgentEvent::TryingAgain => {
+                println!("It broke something. One more try, now that it knows what.");
             }
             AgentEvent::Finalising => {
                 println!("Out of steps. Asking for the final report.");

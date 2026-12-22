@@ -332,6 +332,7 @@ pub fn run_doctor() -> Result<()> {
             );
         }
     }
+    println!("[info] {}", triple_m_core::sandbox::status());
     println!();
     println!("Tools your own projects may need (triple-m itself needs none of them):");
     for (name, program) in [

@@ -15,7 +15,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
 use triple_m_core::actions::Mutation;
-use triple_m_core::agent::{AgentConfig, AgentEvent, MAX_AGENT_STEPS, MAX_CHANGE_STEPS};
+use triple_m_core::agent::{
+    AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
+};
 use triple_m_core::client_from_settings;
 use triple_m_core::proof::{
     find_check, measure, run_proven, ProvenOutcome, State, Verdict, PROOF_TIMEOUT,
@@ -556,6 +558,13 @@ fn show_event(event: &AgentEvent) {
             );
         }
         AgentEvent::Thinking { .. } => {}
+        AgentEvent::TryingAgain => {
+            println!();
+            say(
+                "It broke something. One more try, now that it knows what.",
+                plain,
+            );
+        }
         AgentEvent::Finalising => {
             println!(
                 "  {}",
@@ -902,6 +911,18 @@ pub fn run(root: PathBuf) -> Result<()> {
                     println!("  model     {} ({})", client.provider(), client.model_name());
                     println!("  steps     up to {steps} per goal");
                     println!("  project   {}", root.display());
+                    let get = |key: &str| std::env::var(key).ok();
+                    if let Some(used) = triple_m_core::services::service(client.provider())
+                        .and_then(|s| triple_m_core::services::usage_today(s, &get))
+                    {
+                        println!("  tokens    {used}");
+                    }
+                    let sandbox = if triple_m_core::sandbox::active() {
+                        "on: commands can write only in this project"
+                    } else {
+                        "off: commands run with your own permissions"
+                    };
+                    println!("  sandbox   {sandbox}");
                     match crate::last::load(&root) {
                         Some(r) if !r.undone => println!("  last job  can be put back with /undo"),
                         Some(_) => println!("  last job  was put back (/redo brings it back)"),
@@ -986,6 +1007,10 @@ pub fn run(root: PathBuf) -> Result<()> {
             steps
         };
         let mut look_mode = Mode::Read;
+        if line.len() > GOAL_LIMIT_BYTES {
+            say(crate::TOO_LONG, plain);
+            continue;
+        }
         run_goal(
             &root,
             &line,

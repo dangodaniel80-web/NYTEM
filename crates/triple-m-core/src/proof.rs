@@ -16,10 +16,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{check_command_with, Mutation};
-use crate::agent::{run_agent_with, AgentConfig, AgentEvent, AgentOutcome, Approver};
+use crate::agent::{
+    run_agent_with, AgentConfig, AgentEvent, AgentOutcome, Approver, GOAL_LIMIT_BYTES,
+    SECOND_TRY_BYTES,
+};
 use crate::basic;
 use crate::checks::{parse_checks, run_check_full, CheckSpec, CheckStatus, CHECKS_FILE};
 use crate::model::{local_only, ModelClient};
+use crate::review::cap;
 use crate::snapshot::{self, Change};
 
 /// The longest the project's check may run, each time.
@@ -503,7 +507,7 @@ pub fn run_proven(
     let mut before: Option<Measured> = None;
     let mut problems_before = Vec::new();
     let mut allowed = true;
-    let outcome = {
+    let mut outcome = {
         let mut inner = |mutation: &Mutation| -> bool {
             if !approve(mutation) {
                 return false;
@@ -539,7 +543,7 @@ pub fn run_proven(
         };
     };
     // Looked at before the check runs again, so files the check makes are not counted.
-    let (changes, not_ours) = snapshot::run_changes(root, &id).unwrap_or_default();
+    let (mut changes, mut not_ours) = snapshot::run_changes(root, &id).unwrap_or_default();
     if changes.is_empty() && outcome.changes == 0 {
         return ProvenOutcome {
             outcome,
@@ -560,8 +564,35 @@ pub fn run_proven(
             }
         }
     };
-    let stopped = config.cancelled();
-    let after = (allowed && !stopped).then(|| again(cancel));
+    let mut stopped = config.cancelled();
+    let mut after = (allowed && !stopped).then(|| again(cancel));
+    // One more try before everything is put back: the model now sees what it broke. The check is
+    // not enough of a reason when it failed before, because then the goal may be something else.
+    let worked = |m: &Measured| matches!(m.state, State::Passed | State::NoTests);
+    if let (Some(was), Some(now)) = (&before, &after) {
+        if outcome.finished && worked(was) && now.state == State::Failed {
+            on_event(&AgentEvent::TryingAgain);
+            let retry = AgentConfig {
+                continues: Some(id.clone()),
+                ..config.clone()
+            };
+            let goal = second_goal(goal, &now.detail);
+            let mut same = |mutation: &Mutation| approve(mutation);
+            let second = run_agent_with(root, &goal, client, &retry, on_event, Some(&mut same));
+            outcome.steps.extend(second.steps);
+            outcome.model_calls += second.model_calls;
+            outcome.credentials_removed += second.credentials_removed;
+            outcome.changes += second.changes;
+            outcome.finished = second.finished;
+            outcome.note = second.note;
+            outcome.report = second.report;
+            (changes, not_ours) = snapshot::run_changes(root, &id).unwrap_or_default();
+            stopped = config.cancelled();
+            if !stopped {
+                after = Some(again(cancel));
+            }
+        }
+    }
     let mut tests_changed = changed_tests(root, &id, &changes, check.as_ref());
     if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
         tests_changed.push("the project's test command".to_string());
@@ -634,6 +665,16 @@ pub fn run_proven(
         outcome,
         receipt: Some(receipt),
     }
+}
+
+/// The goal of the second try: the first one, and what the check says now.
+fn second_goal(goal: &str, failure: &str) -> String {
+    let (goal, _) = cap(goal.trim(), GOAL_LIMIT_BYTES);
+    let failure = crate::secrets::strip_controls(failure);
+    let (failure, _) = cap(failure.trim(), SECOND_TRY_BYTES - 450);
+    format!(
+        "{goal}\n\nYou already worked on this, and your changes are in the files. But the project's check passed before and fails now, so your changes broke something. What the check printed:\n{failure}\nFind the cause and fix it, without weakening the tests. This is the last try: if the check still fails, everything is put back."
+    )
 }
 
 struct Lock(fs::File);
@@ -857,6 +898,38 @@ mod tests {
         assert_eq!(r.verdict, Verdict::ProvenFixed, "{}", r.render());
         assert_eq!(r.changed, ["src.rs"]);
         assert!(!r.put_back);
+    }
+
+    #[test]
+    fn broken_work_gets_one_more_try_and_undo_covers_both() {
+        let d = project(GOOD);
+        // It says it is done twice: the first time it is told to check its work.
+        let actions = [
+            write("src.rs", BAD),
+            write("one.txt", "1"),
+            finish(),
+            finish(),
+            write("src.rs", "pub fn better() {}\n"),
+            write("two.txt", "2"),
+        ];
+        let mut r = run(&d, &actions, true).unwrap();
+        assert_eq!(r.verdict, Verdict::StillWorking, "{}", r.render());
+        assert_eq!(r.changed, ["src.rs"]);
+        assert_eq!(r.created, ["one.txt", "two.txt"]);
+        toggle(d.path(), &mut r, snapshot::DEFAULT_LIMIT_BYTES).unwrap();
+        assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+        assert!(!d.path().join("one.txt").exists() && !d.path().join("two.txt").exists());
+    }
+
+    #[test]
+    fn the_second_try_names_the_goal_and_the_failure_and_fits() {
+        let text = second_goal(&"g".repeat(9_000), &"f".repeat(9_000));
+        assert!(
+            text.len() <= GOAL_LIMIT_BYTES + SECOND_TRY_BYTES,
+            "{}",
+            text.len()
+        );
+        assert!(text.contains("ggg") && text.contains("fff") && text.contains("last try"));
     }
 
     #[test]

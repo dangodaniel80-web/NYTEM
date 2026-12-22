@@ -194,12 +194,27 @@ fn run_inner(
         .stderr(Stdio::piped());
     if scrub {
         for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(looks_like_secret_name) {
+            // Git settings given this way come in sets. With only the names removed, for having KEY
+            // in them, every git command would fail.
+            let git = |n: &str| {
+                ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+                    .iter()
+                    .any(|part| n.starts_with(part))
+            };
+            if name
+                .to_str()
+                .is_some_and(|n| looks_like_secret_name(n) || git(n))
+            {
                 command.env_remove(&name);
             }
         }
     }
-    let mut child = match command.spawn() {
+    let started = if scrub {
+        crate::sandbox::spawn(command, root, &spec.command)
+    } else {
+        command.spawn()
+    };
+    let mut child = match started {
         Ok(child) => child,
         Err(err) => {
             let result = CheckResult {

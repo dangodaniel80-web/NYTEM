@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::actions::{
     apply, can_prove, check_mutation, confine, is_change_tool, is_look_tool, list_files,
-    parse_mutation, read_file, Mutation, CHANGE_TOOLS, LOOK_TOOLS,
+    parse_mutation, read_file, search, Mutation, CHANGE_TOOLS, LOOK_TOOLS,
 };
 use crate::capabilities::{dependency_check_report, rules_check_report};
 use crate::explain::explain_repo;
@@ -47,7 +47,9 @@ pub const OBSERVATION_LIMIT_BYTES: usize = 4_000;
 /// The most bytes of earlier conversation sent with a request.
 pub const CONTEXT_LIMIT_BYTES: usize = 1_200;
 /// The longest goal, in bytes.
-pub const GOAL_LIMIT_BYTES: usize = 500;
+pub const GOAL_LIMIT_BYTES: usize = 2_000;
+/// What a second try may add to the goal, in bytes.
+pub(crate) const SECOND_TRY_BYTES: usize = 1_200;
 /// How long to wait when a free tier says its limit was reached, and how many times to retry.
 pub const RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 pub const RATE_LIMIT_RETRIES: usize = 5;
@@ -150,6 +152,9 @@ pub enum AgentEvent {
         id: String,
     },
     Finalising,
+    /// The project's check passed before the run and fails now. The model gets one more try
+    /// before the files are put back.
+    TryingAgain,
     /// The model is being asked for the next step. This can take a while on a free tier.
     Thinking {
         number: usize,
@@ -187,6 +192,8 @@ pub struct AgentConfig {
     /// Earlier messages of the conversation, for context. Credentials are removed before it is
     /// sent, and it is cut to `CONTEXT_LIMIT_BYTES`.
     pub conversation: String,
+    /// The snapshot of an earlier run that this one goes on from. Undo then covers both.
+    pub continues: Option<String>,
     /// Set this to true to stop the run before its next step. The run then reports what it did.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -208,6 +215,7 @@ impl Default for AgentConfig {
             snapshot_limit: snapshot::DEFAULT_LIMIT_BYTES,
             friendly: false,
             conversation: String::new(),
+            continues: None,
             cancel: None,
         }
     }
@@ -253,7 +261,7 @@ step, until you can write your report.\n\nTools you may use:\n",
     if !git {
         text.push_str(
             "\nThis folder is not a git project, so there is no diff and no list of changed files. \
-Start with list_files to see what is here, then read_file.\n",
+Start with list_files to see what is here, or search to find a text, then read_file.\n",
         );
     }
     if changes {
@@ -688,6 +696,15 @@ struct ChangeState {
 fn run_look_tool(root: &Path, name: &str, input: &str, args: &Value) -> Result<String, String> {
     match name {
         "list_files" => list_files(root, input),
+        "search" => {
+            let field = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or("");
+            // Models also call the text by other names.
+            let text = [input, field("text"), field("query"), field("pattern")]
+                .into_iter()
+                .find(|t| !t.trim().is_empty())
+                .unwrap_or("");
+            search(root, text, field("path"))
+        }
         _ => {
             let start = args
                 .get("start")
@@ -794,7 +811,12 @@ pub fn run_agent_with(
 ) -> AgentOutcome {
     let changes_allowed = approver.is_some();
     let (goal_clean, mut removed) = redact(goal.trim());
-    let (goal_text, _) = cap(&goal_clean, GOAL_LIMIT_BYTES);
+    // A second try also says what went wrong the first time.
+    let goal_limit = match config.continues {
+        Some(_) => GOAL_LIMIT_BYTES + SECOND_TRY_BYTES,
+        None => GOAL_LIMIT_BYTES,
+    };
+    let (goal_text, _) = cap(&goal_clean, goal_limit);
     let (context_clean, n_context) = redact(&config.conversation);
     removed += n_context;
     let (mut context, _) = cap(&context_clean, CONTEXT_LIMIT_BYTES);
@@ -811,7 +833,7 @@ pub fn run_agent_with(
     let mut steps: Vec<StepLog> = Vec::new();
     let mut calls = 0;
     let mut state = ChangeState {
-        snapshot: None,
+        snapshot: config.continues.clone(),
         changes: 0,
         unverified: false,
         verify_asked: false,
@@ -1228,6 +1250,7 @@ mod tests {
             snapshot_limit: 10_000_000,
             friendly: false,
             conversation: String::new(),
+            continues: None,
             cancel: None,
         }
     }

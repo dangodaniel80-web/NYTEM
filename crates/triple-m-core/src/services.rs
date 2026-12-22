@@ -3,8 +3,11 @@
 //! They are never used by `auto` and never as a backup, so nothing here can cost money or receive
 //! your code by surprise. A project's `.env` cannot choose them either; the CLI sees to that.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::CoreError;
@@ -21,6 +24,12 @@ const LOCAL_LIMIT: Duration = Duration::from_secs(900);
 const CLOUD_LIMIT: Duration = Duration::from_secs(300);
 /// Small enough for the 32,000 token window the README asks you to set.
 const LOCAL_INPUT_BYTES: usize = 24_000;
+/// The most tokens a day that a paid service may use, unless you set another number.
+pub const DAILY_TOKENS: &str = "TRIPLE_M_DAILY_TOKENS";
+const DEFAULT_DAILY_TOKENS: u64 = 1_000_000;
+/// The file where they are counted. The program sets this itself.
+pub const USAGE_FILE: &str = "TRIPLE_M_USAGE_FILE";
+
 /// The port Ollama listens on.
 const LOCAL_PORT: u16 = 11434;
 
@@ -40,6 +49,8 @@ pub struct Service {
     pub default_model: &'static str,
     /// The name of the field that limits a reply, thinking included.
     limit_field: &'static str,
+    /// It costs money, so there is a limit for each day.
+    pub paid: bool,
     /// What a person has to know before they choose it.
     pub notice: &'static str,
 }
@@ -54,6 +65,7 @@ pub const SERVICES: &[Service] = &[
         model_setting: "QWEN_MODEL",
         default_model: "qwen4-max",
         limit_field: "max_completion_tokens",
+        paid: true,
         notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Triple M reads is sent to Alibaba Cloud.",
     },
     Service {
@@ -65,6 +77,7 @@ pub const SERVICES: &[Service] = &[
         model_setting: "NVIDIA_MODEL",
         default_model: "nvidia/nemotron-3-ultra-550b-a55b",
         limit_field: "max_tokens",
+        paid: false,
         notice: "Free trial, for testing only. NVIDIA may use what is sent to improve its products, so do not use it with private or work code.",
     },
     Service {
@@ -76,6 +89,7 @@ pub const SERVICES: &[Service] = &[
         model_setting: "TRIPLE_M_LOCAL_MODEL",
         default_model: "qwen4:35b-a3b",
         limit_field: "max_tokens",
+        paid: false,
         notice: "Free, and what Triple M reads stays on this computer. It needs a strong computer, with about 25 GB of memory to spare.",
     },
 ];
@@ -87,12 +101,100 @@ pub fn service(provider: &str) -> Option<&'static Service> {
     SERVICES.iter().find(|s| s.name == name)
 }
 
+/// The tokens used today, and how many a day may use. Days change at midnight UTC.
+struct Meter {
+    limit: u64,
+    file: Option<PathBuf>,
+    /// The day and its count, for when the file cannot be read or written.
+    seen: Mutex<Usage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Usage {
+    day: String,
+    tokens: u64,
+}
+
+fn read_usage(file: &Path) -> Option<Usage> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
+fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+impl Meter {
+    fn from_settings(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, CoreError> {
+        let limit = match get(DAILY_TOKENS) {
+            Some(text) => text.trim().replace(['_', ','], "").parse().map_err(|_| {
+                CoreError::Setting(format!("{DAILY_TOKENS} '{text}' is not a whole number"))
+            })?,
+            None => DEFAULT_DAILY_TOKENS,
+        };
+        Ok(Self {
+            limit,
+            file: get(USAGE_FILE).map(PathBuf::from),
+            seen: Mutex::default(),
+        })
+    }
+
+    /// The larger of the two counts, so a file that was lost or could not be written does not
+    /// start the day again.
+    fn used(&self, day: &str) -> u64 {
+        let seen = self.seen.lock().map(|s| s.clone()).unwrap_or_default();
+        let saved = self.file.as_deref().and_then(read_usage);
+        [Some(seen), saved]
+            .into_iter()
+            .flatten()
+            .filter(|u| u.day == day)
+            .map(|u| u.tokens)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn add(&self, day: &str, tokens: u64) {
+        let now = Usage {
+            day: day.to_string(),
+            tokens: self.used(day).saturating_add(tokens),
+        };
+        if let (Some(file), Ok(text)) = (&self.file, serde_json::to_string(&now)) {
+            if let Some(folder) = file.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            let _ = std::fs::write(file, text);
+        }
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = now;
+        }
+    }
+}
+
+/// What a reply says it cost, or a guess from the sizes when it does not say.
+fn tokens_of(request: &Value, reply: &str) -> u64 {
+    serde_json::from_str::<Value>(reply)
+        .ok()
+        .and_then(|v| v.pointer("/usage/total_tokens")?.as_u64())
+        .unwrap_or_else(|| (request.to_string().len() + reply.len()) as u64 / 3)
+}
+
+/// One line about today's use of a paid service, or `None` when the service is not paid.
+pub fn usage_today(service: &Service, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let meter = service.paid.then(|| Meter::from_settings(get).ok())??;
+    let used = meter.used(&today());
+    Some(format!(
+        "{used} of {} tokens used today ({DAILY_TOKENS})",
+        meter.limit
+    ))
+}
+
 /// A client for one of the services.
 pub struct ServiceClient {
     service: &'static Service,
     base: String,
     api_key: Option<String>,
     model: String,
+    /// Only for a paid service.
+    meter: Option<Meter>,
 }
 
 impl ServiceClient {
@@ -135,6 +237,10 @@ impl ServiceClient {
             base,
             api_key,
             model,
+            meter: match service.paid {
+                true => Some(Meter::from_settings(get)?),
+                false => None,
+            },
         })
     }
 
@@ -191,8 +297,21 @@ impl ServiceClient {
     }
 
     fn chat(&self, request: &ChatRequest, step: bool) -> Result<String, CoreError> {
+        let day = today();
+        if let Some(meter) = &self.meter {
+            if meter.used(&day) >= meter.limit {
+                return Err(self.fail(format!(
+                    "Triple M stopped before spending more: today's {} tokens for {} are used up. This is your own setting, {DAILY_TOKENS}. Raise it in your settings file, use another model, or go on tomorrow.",
+                    meter.limit, self.service.label
+                )));
+            }
+        }
         let text = self.chat_with(request, step, Duration::from_secs(2), |body| {
-            self.send("/chat/completions", Some(body))
+            let sent = self.send("/chat/completions", Some(body));
+            if let (Some(meter), Ok((200, reply))) = (&self.meter, &sent) {
+                meter.add(&day, tokens_of(body, reply));
+            }
+            sent
         })?;
         parse_non_empty_openai_reply(
             self.service.name,
@@ -367,6 +486,58 @@ mod tests {
             system: "s".into(),
             user: "u".into(),
         }
+    }
+
+    #[test]
+    fn a_paid_model_stops_at_the_daily_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new/tokens.json");
+        let path = file.to_string_lossy().to_string();
+        let get = |name: &str| match name {
+            "QWEN_API_KEY" => Some("k".to_string()),
+            DAILY_TOKENS => Some("1_000".to_string()),
+            USAGE_FILE => Some(path.clone()),
+            _ => None,
+        };
+        let client = ServiceClient::from_settings(service("qwen").unwrap(), &get).unwrap();
+        let meter = client.meter.as_ref().unwrap();
+        meter.add("2020-01-01", 5_000);
+        assert_eq!(meter.used(&today()), 0, "another day does not count");
+        meter.add(&today(), 600);
+        meter.add(&today(), 600);
+        // Another start of the program reads the same count.
+        let again = ServiceClient::from_settings(service("qwen").unwrap(), &get).unwrap();
+        assert_eq!(again.meter.as_ref().unwrap().used(&today()), 1_200);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            meter.used(&today()),
+            1_200,
+            "a lost file does not start again"
+        );
+        let request = ChatRequest {
+            system: "s".into(),
+            user: "u".into(),
+        };
+        // Refused before anything is sent.
+        let error = client.complete(&request).unwrap_err().to_string();
+        assert!(error.contains(DAILY_TOKENS), "{error}");
+        assert!(
+            !crate::model::is_rate_limit(&error),
+            "it must not wait and retry"
+        );
+        assert!(usage_today(service("local").unwrap(), &get).is_none());
+        let bad = |name: &str| match name {
+            DAILY_TOKENS => Some("lots".to_string()),
+            _ => get(name),
+        };
+        assert!(ServiceClient::from_settings(service("qwen").unwrap(), &bad).is_err());
+    }
+
+    #[test]
+    fn tokens_come_from_the_reply_or_are_guessed() {
+        let request = json!({"a": "b"});
+        assert_eq!(tokens_of(&request, r#"{"usage":{"total_tokens":42}}"#), 42);
+        assert!(tokens_of(&request, &"x".repeat(300)) >= 100);
     }
 
     #[test]
