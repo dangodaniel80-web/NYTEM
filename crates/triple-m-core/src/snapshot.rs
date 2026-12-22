@@ -29,6 +29,7 @@ const MANIFEST: &str = "manifest.json";
 /// `manifest.json` cannot collide with the snapshot's own record.
 const FILES: &str = "files";
 /// Files the agent created after the snapshot was taken, with the hash of what it wrote.
+const RUN_LOG: &str = "run.json";
 const CREATED: &str = "created.json";
 /// Version 1 kept the copies directly in the snapshot folder. It can still be restored.
 const SCHEMA_VERSION: u32 = 2;
@@ -88,25 +89,37 @@ pub struct RestorePlan {
     pub kept: Vec<String>,
 }
 
-/// A new snapshot id from the current time, such as `1733241600-123`.
+/// A new snapshot id from the current time, such as `1733241600-123`. Two ids made by one program
+/// are never the same, also when they are made within one millisecond.
 pub fn new_id() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}-{:03}", now.as_secs(), now.subsec_millis())
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    *last = millis(SystemTime::now()).max(*last + 1);
+    format!("{}-{:03}", *last / 1000, *last % 1000)
 }
 
 /// Copies the working tree into a new snapshot. Fails, and leaves nothing behind, if the
 /// id is taken or the total size is over `limit_bytes`.
 pub fn create(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreError> {
-    create_inner(root, id, limit_bytes, false)
+    create_inner(root, id, limit_bytes, false, &[])
 }
 
 /// Like `create`, for the snapshot the agent takes before its first change. When the store is
 /// full, the oldest snapshots taken this way are removed to make room, so a project never
 /// reaches a point where the agent can no longer work. Snapshots you took yourself are kept.
 pub fn create_automatic(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreError> {
-    create_inner(root, id, limit_bytes, true)
+    create_inner(root, id, limit_bytes, true, &[])
+}
+
+/// Like `create_automatic`, but never removes the snapshots named in `keep`, because going back
+/// depends on them. When nothing else can go, the store holds one more than its limit.
+pub fn create_keeping(
+    root: &Path,
+    id: &str,
+    limit_bytes: u64,
+    keep: &[&str],
+) -> Result<Manifest, CoreError> {
+    create_inner(root, id, limit_bytes, true, keep)
 }
 
 fn create_inner(
@@ -114,6 +127,7 @@ fn create_inner(
     id: &str,
     limit_bytes: u64,
     automatic: bool,
+    keep: &[&str],
 ) -> Result<Manifest, CoreError> {
     let dir = snapshot_dir(root, id)?;
     if dir.exists() {
@@ -125,9 +139,13 @@ fn create_inner(
     let mut to_drop = Vec::new();
     if excess > 0 {
         if automatic {
-            to_drop = oldest_automatic(root, &existing, excess);
+            let may_go: Vec<String> = existing
+                .into_iter()
+                .filter(|id| !keep.contains(&id.as_str()))
+                .collect();
+            to_drop = oldest_automatic(root, &may_go, excess);
         }
-        if to_drop.len() < excess {
+        if to_drop.len() < excess && keep.is_empty() {
             return Err(CoreError::SnapshotLimit(MAX_SNAPSHOTS));
         }
     }
@@ -242,6 +260,231 @@ pub fn record_created(root: &Path, id: &str, rel: &str, is_new: bool) -> Result<
     write_file(&dir.join(CREATED), text.as_bytes())
 }
 
+/// What the agent did after a snapshot was taken, kept next to it. It is how a run's changes are
+/// told apart from edits you made in the meantime.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RunLog {
+    /// Each file the agent wrote, with the hash it left.
+    written: BTreeMap<String, String>,
+    /// Each file or folder the agent deleted. A file may have taken a folder's place since.
+    deleted: BTreeSet<String>,
+    /// When each command ran, as milliseconds since 1970. A command can change any file.
+    commands: Vec<(u64, u64)>,
+}
+
+fn change_log(
+    root: &Path,
+    id: &str,
+    change: impl FnOnce(&mut RunLog) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let dir = snapshot_dir(root, id)?;
+    let mut log = read_log(&dir)?;
+    change(&mut log)?;
+    write_file(&dir.join(RUN_LOG), serde_json::to_string(&log)?.as_bytes())
+}
+
+fn read_log(dir: &Path) -> Result<RunLog, CoreError> {
+    let path = dir.join(RUN_LOG);
+    if !path.is_file() {
+        return Ok(RunLog::default());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_err(&path, e))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Records that the agent wrote or deleted `rel`.
+pub fn record_change(root: &Path, id: &str, rel: &str) -> Result<(), CoreError> {
+    let cleaned = rel.trim().replace('\\', "/");
+    let plain: PathBuf = Path::new(&cleaned)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let path = checked_relative_path(&plain.to_string_lossy())?;
+    let live = root.join(&path);
+    let hash = if live.is_file() {
+        Some(hash_file(&live)?)
+    } else {
+        None
+    };
+    change_log(root, id, |log| {
+        let key = relative(Path::new(""), &path);
+        match hash {
+            Some(hash) => {
+                log.written.insert(key, hash);
+            }
+            None => {
+                log.deleted.insert(key);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Records when a command ran.
+pub fn record_command(
+    root: &Path,
+    id: &str,
+    start: SystemTime,
+    end: SystemTime,
+) -> Result<(), CoreError> {
+    change_log(root, id, |log| {
+        log.commands.push((millis(start), millis(end)));
+        Ok(())
+    })
+}
+
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// One file a run changed: its hash before and after. `None` means there was no file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// What differs from snapshot `id` now: the changes the run made, and the paths that somebody
+/// else changed in the meantime. A file counts as the run's when the agent wrote exactly what is
+/// there now, or when it was last changed while one of its commands was running.
+pub fn run_changes(root: &Path, id: &str) -> Result<(Vec<Change>, Vec<String>), CoreError> {
+    let dir = snapshot_dir(root, id)?;
+    let manifest = read_manifest(&dir, id)?;
+    let log = read_log(&dir)?;
+    // The system's file clock can be a few milliseconds behind.
+    let by_command = |live: &Path| {
+        let changed = fs::metadata(live).and_then(|m| m.modified()).map(millis);
+        changed.is_ok_and(|at| {
+            log.commands
+                .iter()
+                .any(|(start, end)| (start.saturating_sub(50)..=*end).contains(&at))
+        })
+    };
+    let mut before: BTreeMap<String, String> = manifest
+        .files
+        .into_iter()
+        .map(|f| (f.path, f.sha256))
+        .collect();
+    let (mut ours, mut others) = (Vec::new(), Vec::new());
+    for (path, live, _) in collect_files(root)? {
+        let after = Some(hash_file(&live)?);
+        let was = before.remove(&path);
+        if was == after {
+            continue;
+        }
+        if log.written.get(&path) == after.as_ref() || by_command(&live) {
+            ours.push(Change {
+                path,
+                before: was,
+                after,
+            });
+        } else {
+            others.push(path);
+        }
+    }
+    // What is left was in the snapshot and is gone now.
+    for (path, hash) in before {
+        let deleted = Path::new(&path)
+            .ancestors()
+            .any(|part| log.deleted.contains(&relative(Path::new(""), part)));
+        if deleted || !log.commands.is_empty() {
+            ours.push(Change {
+                path,
+                before: Some(hash),
+                after: None,
+            });
+        } else {
+            others.push(path);
+        }
+    }
+    ours.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((ours, others))
+}
+
+/// Moves a run's files back to how they were before it (`back`), or forward to how it left them.
+/// `source` is the snapshot that holds the version wanted. A file that is not as the last move
+/// left it was changed by somebody else since, so it is left alone and returned.
+pub fn move_changes(
+    root: &Path,
+    source: &str,
+    changes: &[Change],
+    back: bool,
+) -> Result<Vec<String>, CoreError> {
+    let stored_root = snapshot_dir(root, source)?.join(FILES);
+    let mut left_alone = Vec::new();
+    let (mut removals, mut copies) = (Vec::new(), Vec::new());
+    for change in changes {
+        let (from, to) = if back {
+            (&change.after, &change.before)
+        } else {
+            (&change.before, &change.after)
+        };
+        let rel = checked_relative_path(&change.path)?;
+        let live = root.join(&rel);
+        refuse_links(root, &live)?;
+        let now = if live.is_file() {
+            Some(hash_file(&live)?)
+        } else {
+            None
+        };
+        if now == *to {
+            continue;
+        }
+        if now != *from {
+            left_alone.push(change.path.clone());
+            continue;
+        }
+        match to {
+            None => removals.push(live),
+            Some(hash) => {
+                let stored = stored_root.join(&rel);
+                if !stored.is_file() || hash_file(&stored)? != *hash {
+                    return Err(CoreError::SnapshotCorrupt(change.path.clone()));
+                }
+                copies.push((stored, live));
+            }
+        }
+    }
+    replace_files(root, &copies, &removals)?;
+    Ok(left_alone)
+}
+
+/// Removes first, then copies: a file may be where a folder has to go, or the other way round.
+fn replace_files(
+    root: &Path,
+    copies: &[(PathBuf, PathBuf)],
+    removals: &[PathBuf],
+) -> Result<(), CoreError> {
+    for live in removals {
+        fs::remove_file(live).map_err(|e| io_err(live, e))?;
+        // `remove_dir` only removes an empty folder, so this stops at the first one in use.
+        for parent in live.ancestors().skip(1).take_while(|p| *p != root) {
+            if fs::remove_dir(parent).is_err() {
+                break;
+            }
+        }
+    }
+    for (stored, live) in copies {
+        if let Some(parent) = live.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+        }
+        if live.is_dir() {
+            fs::remove_dir(live).map_err(|e| io_err(live, e))?;
+        }
+        fs::copy(stored, live).map_err(|e| io_err(live, e))?;
+    }
+    Ok(())
+}
+
+/// The text of a file as snapshot `id` holds it.
+pub fn stored_text(root: &Path, id: &str, path: &str) -> Option<String> {
+    let dir = snapshot_dir(root, id).ok()?;
+    fs::read_to_string(dir.join(FILES).join(checked_relative_path(path).ok()?)).ok()
+}
+
 fn read_created(dir: &Path) -> Result<BTreeMap<String, String>, CoreError> {
     let path = dir.join(CREATED);
     if !path.is_file() {
@@ -320,15 +563,7 @@ pub fn restore(root: &Path, id: &str, apply: bool) -> Result<RestorePlan, CoreEr
         for (_, live) in &copies {
             refuse_links(root, live)?;
         }
-        for (stored, live) in &copies {
-            if let Some(parent) = live.parent() {
-                fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
-            }
-            fs::copy(stored, live).map_err(|e| io_err(live, e))?;
-        }
-        for live in &removals {
-            fs::remove_file(live).map_err(|e| io_err(live, e))?;
-        }
+        replace_files(root, &copies, &removals)?;
         tracing::info!(
             snapshot = id,
             written = copies.len(),

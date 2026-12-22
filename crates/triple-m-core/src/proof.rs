@@ -8,16 +8,19 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde::Serialize;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::actions::{check_command_with, Mutation};
 use crate::agent::{run_agent_with, AgentConfig, AgentEvent, AgentOutcome, Approver};
-use crate::checks::{parse_checks, run_check_scrubbed, CheckSpec, CheckStatus, CHECKS_FILE};
+use crate::basic;
+use crate::checks::{parse_checks, run_check_full, CheckSpec, CheckStatus, CHECKS_FILE};
 use crate::model::{local_only, ModelClient};
-use crate::snapshot::{self, RestorePlan};
+use crate::snapshot::{self, Change};
 
 /// The longest the project's check may run, each time.
 pub const PROOF_TIMEOUT: Duration = Duration::from_secs(300);
@@ -98,71 +101,157 @@ fn has_python_tests(dir: &Path) -> bool {
     })
 }
 
-/// What one run of the check showed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
-pub enum Measured {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
     Passed,
-    /// It ran and failed. Holds the last lines it printed.
-    Failed(String),
+    Failed,
+    TimedOut,
+    /// Nothing is wrong, but there are no tests, so this proves little.
+    NoTests,
     /// It could not give an answer, for example because a tool is not installed.
-    NoAnswer(String),
+    NoAnswer,
+}
+
+/// What one run of the check showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measured {
+    pub state: State,
+    /// The last lines printed when it failed, or the reason there is no answer.
+    pub detail: String,
+    /// How many tests passed and failed, when the output says so.
+    pub passed: Option<usize>,
+    pub failed: Option<usize>,
 }
 
 impl Measured {
+    fn new(state: State, detail: impl Into<String>) -> Self {
+        Self {
+            state,
+            detail: detail.into(),
+            passed: None,
+            failed: None,
+        }
+    }
+
+    fn total(&self) -> Option<usize> {
+        Some(self.passed? + self.failed?)
+    }
+
     fn word(&self) -> String {
-        match self {
-            Measured::Passed => "passed".to_string(),
-            Measured::Failed(_) => "failed".to_string(),
-            Measured::NoAnswer(why) => format!("no answer ({why})"),
+        let count = match (self.passed, self.failed) {
+            (Some(p), Some(f)) if p + f > 0 => format!(" ({p} passed, {f} failed)"),
+            _ => String::new(),
+        };
+        match self.state {
+            State::Passed => format!("passed{count}"),
+            State::Failed => format!("failed{count}"),
+            State::TimedOut => "took too long".to_string(),
+            State::NoTests => "nothing wrong, but no tests".to_string(),
+            State::NoAnswer => format!("no answer ({})", self.detail),
         }
     }
 }
 
 /// Runs the check once. Its commands do not see your API keys.
-pub fn measure(root: &Path, check: &ProjectCheck, limit: Duration) -> Measured {
+pub fn measure(
+    root: &Path,
+    check: &ProjectCheck,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Measured {
     // A project you downloaded chooses these commands, so the agent's refusal list applies.
     for command in &check.commands {
         if let Err(why) = check_command_with(command, local_only()) {
-            return Measured::NoAnswer(format!("the check was refused: {why}"));
+            return Measured::new(State::NoAnswer, format!("the check was refused: {why}"));
         }
     }
+    let mut all = String::new();
     for command in &check.commands {
         let spec = CheckSpec {
             name: "project check".to_string(),
             command: command.clone(),
         };
-        let result = run_check_scrubbed(&spec, root, limit);
-        let output = result.tail.join("\n");
+        let (result, output) = run_check_full(&spec, root, limit, cancel);
+        all.push_str(&output);
+        all.push('\n');
+        let (passed, failed) = count_tests(&all);
+        let answer = |state, detail: String| Measured {
+            state,
+            detail,
+            passed,
+            failed,
+        };
+        let pytest = command.iter().any(|p| p == "pytest");
         match result.status {
             CheckStatus::Passed => {}
             CheckStatus::NotRunnable(why) => {
-                return Measured::NoAnswer(format!("{} could not start: {why}", command[0]))
+                return Measured::new(State::NoAnswer, format!("{}: {why}", command[0]))
             }
-            CheckStatus::TimedOut => {
-                return Measured::NoAnswer(format!(
-                    "it took longer than {} seconds",
-                    limit.as_secs()
-                ))
-            }
+            CheckStatus::TimedOut => return Measured::new(State::TimedOut, ""),
             CheckStatus::Failed(_) if output.contains("No module named pytest") => {
-                return Measured::NoAnswer("pytest is not installed".to_string())
+                return Measured::new(State::NoAnswer, "pytest is not installed")
             }
             // pytest's code for "no tests were found".
-            CheckStatus::Failed(Some(5)) if command.iter().any(|p| p == "pytest") => {
-                return Measured::NoAnswer("it found no tests".to_string())
-            }
+            CheckStatus::Failed(Some(5)) if pytest => return Measured::new(State::NoTests, ""),
             CheckStatus::Failed(_) => {
-                return Measured::Failed(crate::secrets::strip_controls(
-                    &crate::secrets::redact(&output).0,
-                ))
+                let tail = crate::secrets::redact(&result.tail.join("\n")).0;
+                return answer(State::Failed, crate::secrets::strip_controls(&tail));
             }
         }
     }
-    Measured::Passed
+    let (passed, failed) = count_tests(&all);
+    let go_without_tests = all.contains("[no test files]")
+        && !all
+            .lines()
+            .any(|l| l.starts_with("ok ") || l.starts_with("ok\t"));
+    let none = passed == Some(0) && failed == Some(0);
+    Measured {
+        state: if none || go_without_tests {
+            State::NoTests
+        } else {
+            State::Passed
+        },
+        detail: String::new(),
+        passed,
+        failed,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Reads how many tests passed and failed from the output of cargo, pytest, jest, vitest or
+/// node. `None` when the output does not say.
+fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
+    static SUMMARY: OnceLock<Regex> = OnceLock::new();
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    let summary = SUMMARY.get_or_init(|| {
+        Regex::new(r"^(?:test result: |\s*Tests:?\s+\d|(?:#|ℹ) (?:pass|fail) \d|=*\s*\d+ (?:passed|failed|error|skipped|deselected).* in [\d.]+)")
+            .expect("valid pattern")
+    });
+    let number = NUMBER.get_or_init(|| {
+        Regex::new(r"(\d+) (passed|failed|errors?)\b|(?:#|ℹ) (pass|fail) (\d+)")
+            .expect("valid pattern")
+    });
+    let (mut passed, mut failed, mut seen) = (0, 0, false);
+    for line in output.lines().filter(|l| summary.is_match(l)) {
+        seen = true;
+        for found in number.captures_iter(line) {
+            let word = found.get(2).or(found.get(3)).map_or("", |m| m.as_str());
+            let count: usize = found
+                .get(1)
+                .or(found.get(4))
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            if word.starts_with("pass") {
+                passed += count;
+            } else {
+                failed += count;
+            }
+        }
+    }
+    (seen.then_some(passed), seen.then_some(failed))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     ProvenFixed,
@@ -173,7 +262,7 @@ pub enum Verdict {
 }
 
 /// What triple-m measured about one run. Nothing in it comes from the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub verdict: Verdict,
     /// The verdict in one plain sentence.
@@ -186,11 +275,17 @@ pub struct Receipt {
     pub created: Vec<String>,
     /// Tests, or settings of the tests, that the run changed.
     pub tests_changed: Vec<String>,
-    /// The snapshot that undoes the run.
+    /// Files that somebody else changed during the run. They are never put back.
+    pub not_ours: Vec<String>,
+    /// Every file the run changed, to move it back and forth.
+    pub changes: Vec<Change>,
+    /// The snapshot from before the run.
     pub snapshot: String,
     /// True when the files were put back because the run broke the project.
     pub put_back: bool,
-    /// The snapshot that holds the agent's version, when the files were put back.
+    /// True when the files are now as they were before the run.
+    pub undone: bool,
+    /// The snapshot that holds the agent's version, once the files were put back.
     pub agent_version: Option<String>,
 }
 
@@ -212,6 +307,7 @@ impl Receipt {
             ("changed ", &self.changed),
             ("created ", &self.created),
             ("tests   ", &self.tests_changed),
+            ("not mine", &self.not_ours),
         ] {
             if !files.is_empty() {
                 text.push_str(&format!("  {label} {}\n", short_list(files)));
@@ -261,9 +357,101 @@ fn is_test_path(path: &str) -> bool {
 }
 
 fn decides_tests(name: &str) -> bool {
-    matches!(name, "conftest.py" | "pytest.ini" | "tox.ini" | CHECKS_FILE)
-        || name.starts_with("jest.config.")
+    matches!(
+        name,
+        "conftest.py" | "pytest.ini" | ".pytest.ini" | "tox.ini" | "setup.cfg" | CHECKS_FILE
+    ) || name.starts_with("jest.config.")
         || name.starts_with("vitest.config.")
+}
+
+/// The part of a file that says how tests run, or that holds tests next to the code. Changing
+/// this part is changing the tests; changing the rest of the file is not.
+fn test_part(name: &str, text: &str) -> String {
+    let toml_part = |keys: &[&[&str]]| {
+        let table = toml::from_str::<toml::Table>(text).unwrap_or_default();
+        let root = toml::Value::Table(table);
+        keys.iter()
+            .filter_map(|path| path.iter().try_fold(&root, |at, key| at.get(*key)))
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match name {
+        "pyproject.toml" => toml_part(&[&["tool", "pytest"]]),
+        "cargo.toml" => toml_part(&[
+            &["test"],
+            &["lib", "test"],
+            &["bin"],
+            &["package", "autotests"],
+            &["workspace", "members"],
+            &["workspace", "exclude"],
+            &["workspace", "default-members"],
+        ]),
+        "package.json" => {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            ["scripts", "jest", "vitest", "mocha", "ava"]
+                .iter()
+                .filter_map(|key| value.get(key))
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ if name.ends_with(".rs") => ["#[cfg(test)]", "#[test]"]
+            .iter()
+            .filter_map(|mark| text.find(mark))
+            .min()
+            .map(|at| text[at..].to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Tests, and settings of tests, that a run changed. A new test is welcome; changing or removing
+/// one that was there is not proof of anything.
+fn changed_tests(
+    root: &Path,
+    id: &str,
+    changes: &[Change],
+    check: Option<&ProjectCheck>,
+) -> Vec<String> {
+    let words: Vec<&str> = check
+        .iter()
+        .flat_map(|c| {
+            let commands = c.commands.iter().flatten().map(String::as_str);
+            commands.chain(c.definition.split_whitespace())
+        })
+        .map(|w| {
+            w.trim_matches(['"', '\'', ',', ';'])
+                .trim_start_matches("./")
+        })
+        .collect();
+    const SCRIPTS: &[&str] = &[
+        "sh", "js", "mjs", "cjs", "ts", "py", "rb", "ps1", "bat", "cmd",
+    ];
+    changes
+        .iter()
+        .filter(|change| {
+            let path = change.path.as_str();
+            let lower = path.to_ascii_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            let is_script = name
+                .rsplit_once('.')
+                .is_none_or(|(_, e)| SCRIPTS.contains(&e));
+            if decides_tests(name) || (is_script && words.contains(&path)) {
+                return true;
+            }
+            if change.before.is_some() && is_test_path(path) {
+                return true;
+            }
+            let before = snapshot::stored_text(root, id, path).unwrap_or_default();
+            let after = fs::read_to_string(root.join(path)).unwrap_or_default();
+            let was = test_part(name, &before);
+            // Tests in a file, or a project file, that did not exist before are new, not changed.
+            let new = change.before.is_none() && name != "pyproject.toml";
+            !new && was != test_part(name, &after) && !(was.is_empty() && name.ends_with(".rs"))
+        })
+        .map(|change| change.path.clone())
+        .collect()
 }
 
 /// A run of the agent, and the receipt when it changed something.
@@ -290,9 +478,30 @@ pub fn run_proven(
             receipt: None,
         };
     };
+    // Two runs in one project would undo each other's work.
+    let _lock = match lock(root) {
+        Ok(lock) => lock,
+        Err(why) => {
+            return ProvenOutcome {
+                outcome: AgentOutcome {
+                    steps: Vec::new(),
+                    report: String::new(),
+                    finished: false,
+                    model_calls: 0,
+                    credentials_removed: 0,
+                    note: Some(why),
+                    snapshot: None,
+                    changes: 0,
+                },
+                receipt: None,
+            }
+        }
+    };
+    let cancel = config.cancel.as_deref();
     let mut first = true;
     let mut check: Option<ProjectCheck> = None;
     let mut before: Option<Measured> = None;
+    let mut problems_before = Vec::new();
     let mut allowed = true;
     let outcome = {
         let mut inner = |mutation: &Mutation| -> bool {
@@ -301,14 +510,20 @@ pub fn run_proven(
             }
             if std::mem::take(&mut first) {
                 check = find_check(root);
-                if let Some(found) = &check {
-                    allowed = found.commands.iter().all(|command| {
-                        approve(&Mutation::Run {
-                            command: command.clone(),
-                        })
-                    });
-                    if allowed {
-                        before = Some(measure(root, found, PROOF_TIMEOUT));
+                match &check {
+                    Some(found) => {
+                        allowed = found.commands.iter().all(|command| {
+                            approve(&Mutation::Run {
+                                command: command.clone(),
+                            })
+                        });
+                        if allowed {
+                            before = Some(measure(root, found, PROOF_TIMEOUT, cancel));
+                        }
+                    }
+                    None => {
+                        problems_before = basic::problems(root);
+                        before = Some(Measured::new(State::NoTests, ""));
                     }
                 }
             }
@@ -316,31 +531,104 @@ pub fn run_proven(
         };
         run_agent_with(root, goal, client, config, on_event, Some(&mut inner))
     };
-    let Some(id) = outcome.snapshot.clone().filter(|_| outcome.changes > 0) else {
+    // Every change is preceded by a snapshot. A command that failed can have changed files too.
+    let Some(id) = outcome.snapshot.clone() else {
         return ProvenOutcome {
             outcome,
             receipt: None,
         };
     };
     // Looked at before the check runs again, so files the check makes are not counted.
-    let plan = snapshot::restore(root, &id, false).unwrap_or_default();
-    let stopped = config
-        .cancel
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed));
-    let after = match &check {
-        Some(found) if allowed && !stopped => Some(measure(root, found, PROOF_TIMEOUT)),
-        _ => None,
+    let (changes, not_ours) = snapshot::run_changes(root, &id).unwrap_or_default();
+    if changes.is_empty() && outcome.changes == 0 {
+        return ProvenOutcome {
+            outcome,
+            receipt: None,
+        };
+    }
+    let again = |cancel| match &check {
+        Some(found) => measure(root, found, PROOF_TIMEOUT, cancel),
+        None => {
+            let new: Vec<String> = basic::problems(root)
+                .into_iter()
+                .filter(|p| !problems_before.contains(p))
+                .collect();
+            if new.is_empty() {
+                Measured::new(State::NoTests, "")
+            } else {
+                Measured::new(State::Failed, new.join("\n"))
+            }
+        }
     };
-    let redefined = check.is_some() && find_check(root) != check;
-    let mut receipt = judge(&id, plan, check.as_ref(), before, after, redefined);
+    let stopped = config.cancelled();
+    let after = (allowed && !stopped).then(|| again(cancel));
+    let mut tests_changed = changed_tests(root, &id, &changes, check.as_ref());
+    if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
+        tests_changed.push("the project's test command".to_string());
+    }
+    let (verdict, summary) = judge(
+        check.is_some(),
+        before.as_ref(),
+        after.as_ref(),
+        &mut tests_changed,
+    );
+    let names = |new: bool| {
+        changes
+            .iter()
+            .filter(|c| c.before.is_none() == new)
+            .map(|c| c.path.clone())
+            .collect()
+    };
+    let mut receipt = Receipt {
+        verdict,
+        summary,
+        check: Some(match &check {
+            Some(found) => found.label(),
+            None => "basic checks (links and data files)".to_string(),
+        }),
+        before,
+        after,
+        changed: names(false),
+        created: names(true),
+        tests_changed,
+        not_ours,
+        changes,
+        snapshot: id,
+        put_back: false,
+        undone: false,
+        agent_version: None,
+    };
     if stopped {
         receipt.summary = "Not proven. You stopped the run before it could be checked.".into();
     } else if !allowed {
         receipt.summary = "Not proven. You did not allow the project's check to run.".into();
     }
     if receipt.verdict == Verdict::Broke {
-        put_back(root, &id, config.snapshot_limit, &mut receipt);
+        match toggle_locked(root, &mut receipt, config.snapshot_limit) {
+            Ok(left) => {
+                receipt.put_back = true;
+                // Measured again: only then is it true that things are as they were.
+                let now = again(None);
+                let fine = matches!(now.state, State::Passed | State::NoTests)
+                    || receipt.before.as_ref().is_some_and(|b| {
+                        b.state == now.state && b.passed == now.passed && b.failed == now.failed
+                    });
+                receipt.summary.push_str(if fine {
+                    " Your files were put back, and I checked: it is as before."
+                } else {
+                    " Your files were put back, but the check still does not give the same result as before."
+                });
+                if !left.is_empty() {
+                    receipt.summary.push_str(&format!(
+                        " Left alone, because they were changed since: {}.",
+                        short_list(&left)
+                    ));
+                }
+            }
+            Err(e) => receipt.summary.push_str(&format!(
+                " Your files could not be put back automatically ({e})."
+            )),
+        }
     }
     ProvenOutcome {
         outcome,
@@ -348,102 +636,161 @@ pub fn run_proven(
     }
 }
 
-fn judge(
-    id: &str,
-    plan: RestorePlan,
-    check: Option<&ProjectCheck>,
-    before: Option<Measured>,
-    after: Option<Measured>,
-    redefined: bool,
-) -> Receipt {
-    // A new test is welcome. Changing or removing one that was there is not proof of anything,
-    // and neither is a new file that decides how the tests run.
-    let mut tests_changed: Vec<String> = plan
-        .to_write
-        .iter()
-        .filter(|p| is_test_path(p))
-        .chain(
-            plan.to_remove
-                .iter()
-                .filter(|p| decides_tests(p.rsplit('/').next().unwrap_or(p))),
-        )
-        .cloned()
-        .collect();
-    if redefined && tests_changed.is_empty() {
-        tests_changed.push("the project's test command".to_string());
-    }
-    use Measured::{Failed, NoAnswer, Passed};
-    let (verdict, summary) = match (&before, &after) {
-        (_, None) if check.is_none() => (
-            Verdict::NotProven,
-            "Not proven. This project has no tests to run, so only you can say if it is right."
-                .to_string(),
-        ),
-        (Some(Passed), Some(Failed(_))) => (
-            Verdict::Broke,
-            "It broke something. The check passed before and failed after.".to_string(),
-        ),
-        (_, Some(Passed)) if !tests_changed.is_empty() => (
-            Verdict::NotProven,
-            "Not proven. The check passes, but the tests themselves were changed.".to_string(),
-        ),
-        (Some(Failed(_)), Some(Passed)) => (
-            Verdict::ProvenFixed,
-            "Proven fixed. The check failed before and passes now.".to_string(),
-        ),
-        (Some(Passed), Some(Passed)) => (
-            Verdict::StillWorking,
-            "Still working. Nothing that is tested broke. The tests do not say if your goal was met."
-                .to_string(),
-        ),
-        (_, Some(Failed(_))) => (
-            Verdict::StillFailing,
-            "Still failing. The check does not pass yet.".to_string(),
-        ),
-        (_, Some(Passed)) => (
-            Verdict::StillWorking,
-            "The check passes now. There was no answer before, so nothing shows what changed."
-                .to_string(),
-        ),
-        (_, Some(NoAnswer(why))) => (
-            Verdict::NotProven,
-            format!("Not proven. The check gave no answer: {why}."),
-        ),
-        (_, None) => (Verdict::NotProven, "Not proven.".to_string()),
-    };
-    Receipt {
-        verdict,
-        summary,
-        check: check.map(ProjectCheck::label),
-        before,
-        after,
-        changed: plan.to_write,
-        created: plan.to_remove,
-        tests_changed,
-        snapshot: id.to_string(),
-        put_back: false,
-        agent_version: None,
+struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Said out loud: a command that is just starting can hold a copy of the open file for a
+        // moment, and closing ours alone would leave the project locked until it is gone.
+        let _ = self.0.unlock();
     }
 }
 
-/// Puts the files back, after keeping a copy of the agent's version. Without that copy nothing
-/// is put back: the work would be lost.
-fn put_back(root: &Path, id: &str, limit: u64, receipt: &mut Receipt) {
-    let kept = snapshot::new_id();
-    let done = snapshot::create_automatic(root, &kept, limit)
-        .and_then(|_| snapshot::restore(root, id, true));
-    match done {
-        Ok(_) => {
-            receipt.put_back = true;
-            receipt.agent_version = Some(kept);
-            receipt
-                .summary
-                .push_str(" Your files were put back as they were.");
+/// Holds the project for one run. The lock ends with the program, however it ends. The file is in
+/// the system's temporary folder, so a project where nothing is changed stays untouched. When the
+/// file cannot be made, the run goes on without a lock.
+fn lock(root: &Path) -> Result<Option<Lock>, String> {
+    use sha2::{Digest, Sha256};
+    let full = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let name: String = Sha256::digest(full.to_string_lossy().as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = std::env::temp_dir().join(format!("triple-m-{name}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path);
+    let Ok(file) = file else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(fs::TryLockError::WouldBlock) => {
+            Err("Triple M is already working on this project in another window".to_string())
         }
-        Err(e) => receipt.summary.push_str(&format!(
-            " Your files could not be put back automatically ({e})."
-        )),
+        Err(fs::TryLockError::Error(_)) => Ok(None),
     }
+}
+
+/// Undoes the run on this receipt, or brings its changes back when it was undone. Files that
+/// somebody else changed since are left alone and returned.
+pub fn toggle(root: &Path, receipt: &mut Receipt, limit: u64) -> Result<Vec<String>, String> {
+    let _lock = lock(root)?;
+    toggle_locked(root, receipt, limit)
+}
+
+fn toggle_locked(root: &Path, receipt: &mut Receipt, limit: u64) -> Result<Vec<String>, String> {
+    let source = if receipt.undone {
+        receipt
+            .agent_version
+            .clone()
+            .ok_or("there is nothing to bring back")?
+    } else {
+        // The agent's version is kept before anything is put back, or its work would be lost.
+        if receipt.agent_version.is_none() {
+            let kept = snapshot::new_id();
+            snapshot::create_keeping(root, &kept, limit, &[&receipt.snapshot])
+                .map_err(|e| e.to_string())?;
+            receipt.agent_version = Some(kept);
+        }
+        receipt.snapshot.clone()
+    };
+    let left = snapshot::move_changes(root, &source, &receipt.changes, !receipt.undone)
+        .map_err(|e| e.to_string())?;
+    receipt.undone = !receipt.undone;
+    Ok(left)
+}
+
+fn judge(
+    has_tests: bool,
+    before: Option<&Measured>,
+    after: Option<&Measured>,
+    tests_changed: &mut Vec<String>,
+) -> (Verdict, String) {
+    use State::{Failed, NoAnswer, NoTests, Passed, TimedOut};
+    let (Some(before), Some(after)) = (before, after) else {
+        return (Verdict::NotProven, "Not proven.".to_string());
+    };
+    let was = before.passed.unwrap_or(0);
+    let now = after.passed.unwrap_or(0);
+    let said = |verdict, text: &str| (verdict, text.to_string());
+    match (before.state, after.state) {
+        (NoTests, Failed) if after.failed.is_some_and(|n| n > 0) => said(
+            Verdict::StillFailing,
+            "Still failing. The new tests do not pass yet.",
+        ),
+        (NoTests, Failed) if !has_tests => (
+            Verdict::Broke,
+            format!("It broke something. {}.", short_lines(&after.detail)),
+        ),
+        (Passed | NoTests, Failed) => said(
+            Verdict::Broke,
+            "It broke something. The check passed before and failed after.",
+        ),
+        (Passed | NoTests, TimedOut) => said(
+            Verdict::Broke,
+            "It broke something. The check finished before, and now it takes too long.",
+        ),
+        (Failed, Failed | TimedOut) if now < was => (
+            Verdict::Broke,
+            format!("It broke something. {was} tests passed before and {now} after."),
+        ),
+        (_, Failed | TimedOut) => said(
+            Verdict::StillFailing,
+            "Still failing. The check does not pass yet.",
+        ),
+        (_, NoAnswer) => (
+            Verdict::NotProven,
+            format!("Not proven. The check gave no answer: {}.", after.detail),
+        ),
+        (Passed | Failed, NoTests) => said(
+            Verdict::NotProven,
+            "Not proven. There were tests before, and now there are none.",
+        ),
+        (_, NoTests) if has_tests => said(
+            Verdict::NotProven,
+            "Not proven. Nothing is broken that I can see, but this project has no tests.",
+        ),
+        (_, NoTests) => said(
+            Verdict::NotProven,
+            "Not proven. This project has no tests. Links and data files are still fine. Please look at the result yourself.",
+        ),
+        (_, Passed) => {
+            if let (Some(was), Some(now)) = (before.total(), after.total()) {
+                if now < was {
+                    tests_changed.push(format!("fewer tests ran ({was} before, {now} after)"));
+                }
+            }
+            if !tests_changed.is_empty() {
+                return said(
+                    Verdict::NotProven,
+                    "Not proven. The check passes, but the tests themselves were changed.",
+                );
+            }
+            match before.state {
+                Failed | TimedOut => said(
+                    Verdict::ProvenFixed,
+                    "Proven fixed. The check failed before and passes now.",
+                ),
+                Passed => said(
+                    Verdict::StillWorking,
+                    "Still working. Nothing that is tested broke. The tests do not say if your goal was met.",
+                ),
+                _ => said(
+                    Verdict::StillWorking,
+                    "The check passes now. There was nothing to compare it with from before.",
+                ),
+            }
+        }
+    }
+}
+
+fn short_lines(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    short_list(&lines)
 }
 
 #[cfg(test)]
@@ -452,6 +799,7 @@ mod tests {
     use crate::error::CoreError;
     use crate::model::ChatRequest;
     use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
 
     struct Script(Mutex<VecDeque<String>>);
@@ -542,7 +890,7 @@ mod tests {
         let r = run(&d, &[write("notes.txt", "hi")], true).unwrap();
         assert_eq!(r.verdict, Verdict::NotProven);
         assert_eq!(r.created, ["notes.txt"]);
-        assert!(r.render().contains("no tests to run"));
+        assert!(r.render().contains("no tests"));
     }
 
     #[test]
@@ -564,6 +912,251 @@ mod tests {
         let r = run(&d, &[write("notes.txt", "hi")], true).unwrap();
         assert_eq!(r.verdict, Verdict::NotProven, "{}", r.render());
         assert!(d.path().join("src.rs").exists());
+    }
+
+    #[test]
+    fn a_full_store_never_drops_the_originals() {
+        let d = project(GOOD);
+        for n in 0..snapshot::MAX_SNAPSHOTS - 1 {
+            snapshot::create(d.path(), &format!("mine-{n}"), 1 << 20).unwrap();
+        }
+        let r = run(&d, &[write("src.rs", BAD)], true).unwrap();
+        assert!(r.put_back, "{}", r.render());
+        assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+        assert!(snapshot::list(d.path()).unwrap().contains(&r.snapshot));
+    }
+
+    #[test]
+    fn your_own_edits_during_a_run_are_never_put_back() {
+        let d = project(GOOD);
+        fs::write(d.path().join("notes.txt"), "old").unwrap();
+        let client = Script(Mutex::new(
+            [write("src.rs", BAD), write("x.txt", "x")].into(),
+        ));
+        let notes = d.path().join("notes.txt");
+        let mut approve = |m: &Mutation| {
+            if matches!(m, Mutation::Write { path, .. } if path == "x.txt") {
+                fs::write(&notes, "my new text").unwrap();
+            }
+            true
+        };
+        let config = AgentConfig::default();
+        let r = run_proven(
+            d.path(),
+            "x",
+            &client,
+            &config,
+            &mut |_| {},
+            Some(&mut approve),
+        )
+        .receipt
+        .unwrap();
+        assert!(r.put_back, "{}", r.render());
+        assert_eq!(r.not_ours, ["notes.txt"]);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "my new text");
+        assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn what_a_command_made_is_listed_and_put_back() {
+        let d = project(GOOD);
+        fs::write(d.path().join("gen.rs"), "fn main() { std::fs::write(\"made.txt\", \"x\").unwrap(); std::fs::write(\"src.rs\", \"broken(\").unwrap(); }").unwrap();
+        let command =
+            |c: &[&str]| serde_json::json!({"action": "run_command", "command": c}).to_string();
+        let actions = [
+            command(&["rustc", "gen.rs", "-o", "gen.bin"]),
+            command(&["./gen.bin"]),
+        ];
+        let r = run(&d, &actions, true).unwrap();
+        assert_eq!(r.verdict, Verdict::Broke, "{}", r.render());
+        assert!(
+            r.created.contains(&"made.txt".to_string()),
+            "{}",
+            r.render()
+        );
+        assert!(!d.path().join("made.txt").exists());
+        assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn a_folder_that_became_a_file_is_put_back() {
+        let d = project(GOOD);
+        fs::create_dir(d.path().join("a")).unwrap();
+        fs::write(d.path().join("a/one.txt"), "1").unwrap();
+        let actions = [
+            serde_json::json!({"action": "delete_path", "path": "a"}).to_string(),
+            write("a", "now a file"),
+            write("src.rs", BAD),
+        ];
+        let mut r = run(&d, &actions, true).unwrap();
+        assert!(r.put_back, "{}", r.render());
+        assert_eq!(fs::read_to_string(d.path().join("a/one.txt")).unwrap(), "1");
+        // And forward and back again, any number of times.
+        for undone in [false, true, false] {
+            assert!(toggle(d.path(), &mut r, 1 << 20).unwrap().is_empty());
+            assert_eq!(r.undone, undone);
+            assert_eq!(d.path().join("a").is_dir(), undone);
+        }
+    }
+
+    #[test]
+    fn an_undo_leaves_alone_what_you_changed_since() {
+        let d = project(BAD);
+        let mut r = run(&d, &[write("src.rs", GOOD), write("b.txt", "b")], true).unwrap();
+        fs::write(d.path().join("src.rs"), "pub fn mine() {}\n").unwrap();
+        let left = toggle(d.path(), &mut r, 1 << 20).unwrap();
+        assert_eq!(left, ["src.rs"]);
+        assert!(fs::read_to_string(d.path().join("src.rs"))
+            .unwrap()
+            .contains("mine"));
+        assert!(!d.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_change_approved_before_stop_is_not_made_after_it() {
+        let d = project(GOOD);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let client = Script(Mutex::new([write("src.rs", BAD)].into()));
+        let config = AgentConfig {
+            cancel: Some(stop.clone()),
+            ..AgentConfig::default()
+        };
+        let mut approve = |m: &Mutation| {
+            if matches!(m, Mutation::Run { .. }) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            true
+        };
+        let r = run_proven(
+            d.path(),
+            "x",
+            &client,
+            &config,
+            &mut |_| {},
+            Some(&mut approve),
+        );
+        assert!(r.receipt.is_none());
+        assert_eq!(fs::read_to_string(d.path().join("src.rs")).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn two_runs_in_one_project_do_not_mix() {
+        let d = project(GOOD);
+        let held = lock(d.path()).unwrap();
+        let client = Script(Mutex::new([write("src.rs", BAD)].into()));
+        let config = AgentConfig::default();
+        let r = run_proven(
+            d.path(),
+            "x",
+            &client,
+            &config,
+            &mut |_| {},
+            Some(&mut |_| true),
+        );
+        assert!(r.outcome.note.unwrap().contains("already working"));
+        drop(held);
+        assert!(lock(d.path()).is_ok());
+    }
+
+    #[test]
+    fn a_page_without_tests_gets_basic_checks_and_is_put_back_when_a_link_breaks() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("index.html"), "<a href=\"about.html\">a</a>").unwrap();
+        fs::write(d.path().join("about.html"), "about").unwrap();
+        let gone = serde_json::json!({"action": "delete_path", "path": "about.html"}).to_string();
+        let r = run(&d, &[gone], true).unwrap();
+        assert_eq!(r.verdict, Verdict::Broke, "{}", r.render());
+        assert!(r.summary.contains("about.html"), "{}", r.summary);
+        assert!(d.path().join("about.html").exists());
+        let r = run(&d, &[write("about.html", "better")], true).unwrap();
+        assert_eq!(r.verdict, Verdict::NotProven, "{}", r.render());
+        assert!(!r.put_back);
+    }
+
+    #[test]
+    fn tests_are_counted() {
+        for (output, expected) in [
+            ("test result: ok. 3 passed; 0 failed; 0 ignored\ntest result: ok. 2 passed; 1 failed;", (Some(5), Some(1))),
+            ("==== 1 failed, 4 passed in 0.12s ====", (Some(4), Some(1))),
+            ("2 passed, 3 deselected in 0.01s", (Some(2), Some(0))),
+            ("Tests:       1 failed, 7 passed, 8 total", (Some(7), Some(1))),
+            ("# pass 6\n# fail 2", (Some(6), Some(2))),
+            ("all good", (None, None)),
+        ] {
+            assert_eq!(count_tests(output), expected, "{output}");
+        }
+    }
+
+    #[test]
+    fn verdicts_follow_the_numbers() {
+        let m = |state, passed, failed| Measured {
+            state,
+            detail: String::new(),
+            passed: Some(passed),
+            failed: Some(failed),
+        };
+        let verdict = |b: Measured, a: Measured| judge(true, Some(&b), Some(&a), &mut Vec::new()).0;
+        use State::*;
+        assert_eq!(
+            verdict(m(Failed, 3, 1), m(Passed, 4, 0)),
+            Verdict::ProvenFixed
+        );
+        // The failing test is gone rather than fixed.
+        assert_eq!(
+            verdict(m(Failed, 3, 1), m(Passed, 3, 0)),
+            Verdict::NotProven
+        );
+        // More is broken than before.
+        assert_eq!(verdict(m(Failed, 9, 1), m(Failed, 2, 8)), Verdict::Broke);
+        assert_eq!(
+            verdict(m(Failed, 3, 1), m(Failed, 3, 1)),
+            Verdict::StillFailing
+        );
+        assert_eq!(verdict(m(Passed, 3, 0), m(TimedOut, 0, 0)), Verdict::Broke);
+        assert_eq!(
+            verdict(m(NoTests, 0, 0), m(NoTests, 0, 0)),
+            Verdict::NotProven
+        );
+        assert_eq!(
+            verdict(m(NoTests, 0, 0), m(Failed, 0, 1)),
+            Verdict::StillFailing
+        );
+    }
+
+    #[test]
+    fn test_settings_and_inline_tests_are_told_apart_from_code() {
+        let same = |name: &str, a: &str, b: &str| test_part(name, a) == test_part(name, b);
+        let tests = "#[cfg(test)]\nmod t { #[test] fn x() {} }";
+        assert!(same(
+            "lib.rs",
+            &format!("fn a() {{ 1 }}\n{tests}"),
+            &format!("fn a() {{ 2 }}\n{tests}")
+        ));
+        assert!(!same(
+            "lib.rs",
+            &format!("fn a() {{}}\n{tests}"),
+            "fn a() {}\n"
+        ));
+        assert!(same(
+            "cargo.toml",
+            "[dependencies]\na = \"1\"",
+            "[dependencies]\na = \"2\""
+        ));
+        assert!(!same(
+            "cargo.toml",
+            "[lib]\nname = \"x\"",
+            "[lib]\nname = \"x\"\ntest = false"
+        ));
+        assert!(!same(
+            "pyproject.toml",
+            "",
+            "[tool.pytest.ini_options]\naddopts = \"-k ok\""
+        ));
+        assert!(!same(
+            "package.json",
+            r#"{"scripts":{"test":"jest"}}"#,
+            r#"{"scripts":{"test":"true"}}"#
+        ));
     }
 
     #[test]

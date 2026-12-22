@@ -51,17 +51,17 @@
     <div id="talk">
       <div id="empty">
         <h1>What should work better?</h1>
-        <p>Say it in your own words. Triple M checks your project before and after, and gives you a receipt of what it measured. If something that worked stops working, your files are put back.</p>
+        <p>Say it in your own words. Triple M checks your project before and after, and gives you a receipt. If a check shows that something broke, your files are put back.</p>
         <div class="ideas">
           <button type="button">Find what is broken and fix it</button>
-          <button type="button">Explain what this project does</button>
-          <button type="button">Check this project for mistakes, change nothing</button>
+          <button type="button" data-look>Explain what this project does</button>
+          <button type="button" data-look>Check this project for mistakes, change nothing</button>
         </div>
       </div>
       <ol id="lines" aria-live="polite"></ol>
       <div id="question" role="group" aria-labelledby="question-title" tabindex="-1" hidden>
         <h2 id="question-title"></h2>
-        <details><summary>Show exactly what changes</summary><pre id="question-detail"></pre></details>
+        <details><summary>What changes</summary><pre id="question-detail"></pre></details>
         <div class="row">
           <button type="button" data-answer="yes" class="main">Yes</button>
           <button type="button" data-answer="no">No</button>
@@ -82,6 +82,7 @@
             </select>
           </label>
         </div>
+        <p id="promise" class="small"></p>
       </form>
     </div>
     <aside id="receipt" aria-label="Receipt" aria-live="polite" hidden>

@@ -1,10 +1,29 @@
 # Triple M
 
-Triple M (`triple-m`) is an AI agent that finds the everyday problems developers have with AI tools and solves them, one capability at a time.
+Triple M (`triple-m`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. Use it as an app in your browser, or in the terminal. It is an early version.
 
-## Status
+## What makes it different: proven, or put back
 
-Early build. The command-line program can list the problem backlog, take snapshots and restore them, check dependencies against public registries, run project checks, check pattern rules, review a change with a model, and check a change against written rules. It can also explain a change to a reviewer, and run an autonomous agent that chooses its own steps and, if you allow it, edits, deletes, runs and installs. All seven problems in `problems.json` now have a capability.
+Most AI coding tools change your files and then tell you it worked. triple-m does not ask you to take the AI's word for it.
+
+- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, npm, Go and Python). After the last change it runs the same check again.
+- **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
+- **Broken work does not stay.** If the check passed before and fails after, or fewer tests pass than before, your files are put back and checked again. The agent's version is kept as a snapshot.
+- **Your own edits are safe.** Files you change while it works, or after it, are left alone and named.
+- **It watches for easy ways out.** If existing tests, their settings or the number of tests changed for the worse, the work is not called proven.
+- **It says when it does not know.** No tests means "not proven", never "done". A project without tests, such as a simple website, still gets basic checks: links that lead nowhere and data files that cannot be read.
+
+A check proves only what it tests, and no program can spot every way to weaken a test. If you edit a file while a command of the agent is running, your edit can count as the command's; it is then kept in the snapshot of the agent's version. Putting files back does not undo things a program did outside your project. In read-only mode nothing changes, so there is no receipt.
+
+## Use it in your browser
+
+Open **Triple M** from its icon, or run:
+
+```bash
+triple-m window
+```
+
+This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo, also after a restart. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
 
 ## Install (about two minutes, nothing else to install)
 
@@ -111,28 +130,6 @@ cargo run -p triple-m-cli -- check-deps Cargo.toml
 - Exit code 1 if any name is missing, invalid, or could not be checked. A recent name is a warning only.
 - Only package names are sent, and only to those three registries. Requests go one at a time, one per second.
 - Behind a proxy that inspects HTTPS, set `SSL_CERT_FILE` to a PEM bundle that includes the proxy's certificate. That file then replaces the built-in public roots.
-
-## What makes it different: proven, or put back
-
-Most AI coding tools change your files and then tell you it worked. triple-m does not ask you to take the AI's word for it.
-
-- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, npm, Go and Python). After the last change it runs the same check again.
-- **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
-- **Broken work does not stay.** If the check passed before and fails after, your files are put back. The agent's version is kept as a snapshot.
-- **It cannot mark its own homework.** If the agent changed existing tests, the receipt says so and does not call the work proven.
-- **It says when it does not know.** No tests means "not proven", never "done".
-
-A check proves only what it tests. Putting files back does not undo things a program did outside your project. In read-only mode nothing changes, so there is no receipt.
-
-## Use it in your browser
-
-Open **Triple M** from its icon, or run:
-
-```bash
-triple-m window
-```
-
-This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
 
 ## Snapshots
 

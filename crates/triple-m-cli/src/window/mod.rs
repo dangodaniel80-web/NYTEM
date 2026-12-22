@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use triple_m_core::actions::Mutation;
 use triple_m_core::agent::{AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS};
-use triple_m_core::proof::{run_proven, ProvenOutcome, Receipt};
+use triple_m_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
 use triple_m_core::secrets::strip_controls;
 use triple_m_core::{client_from_settings, snapshot, CoreError, ModelClient};
 
@@ -89,8 +89,6 @@ struct Inner {
     question: Option<Question>,
     answer: Option<Answer>,
     receipt: Option<Receipt>,
-    /// True once the last run was undone, so the page can offer the way back.
-    undone: Option<String>,
     history: Vec<String>,
     groq_key: Option<String>,
     entry_code: Option<String>,
@@ -104,12 +102,47 @@ struct App {
     answered: Condvar,
     stop: Arc<AtomicBool>,
     make_client: MakeClient,
+    /// Where the last project and its receipt are kept, so Undo is still there tomorrow. It is in
+    /// your settings folder, not in the project: a project you downloaded must not bring its own.
+    memory: Option<PathBuf>,
+}
+
+/// What is kept between two starts of the window.
+#[derive(Serialize, Deserialize)]
+struct Memory {
+    project: PathBuf,
+    receipt: Option<Receipt>,
+}
+
+/// Marks a job as over even if it panics or the page goes away, so the window is never stuck.
+struct Over(Shared);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.running = false;
+        inner.question = None;
+    }
 }
 
 type Shared = Arc<App>;
 
 impl App {
-    fn new(port: u16, project: Option<PathBuf>, make_client: MakeClient) -> Result<Self> {
+    fn new(
+        port: u16,
+        project: Option<PathBuf>,
+        memory: Option<PathBuf>,
+        make_client: MakeClient,
+    ) -> Result<Self> {
+        let last: Option<Memory> = memory
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .filter(|last: &Memory| check_project(&last.project).is_ok());
+        let project = project.or_else(|| last.as_ref().map(|l| l.project.clone()));
+        let receipt = last
+            .filter(|l| Some(&l.project) == project.as_ref())
+            .and_then(|l| l.receipt);
         Ok(Self {
             key: random_text()?,
             port,
@@ -122,8 +155,7 @@ impl App {
                 count: 0,
                 question: None,
                 answer: None,
-                receipt: None,
-                undone: None,
+                receipt,
                 history: Vec::new(),
                 groq_key: None,
                 entry_code: Some(random_text()?),
@@ -132,7 +164,31 @@ impl App {
             answered: Condvar::new(),
             stop: Arc::new(AtomicBool::new(false)),
             make_client,
+            memory,
         })
+    }
+
+    /// Keeps the project and its receipt for the next start. Without it only convenience is lost.
+    fn remember(&self) {
+        let last = {
+            let inner = self.lock();
+            let Some(project) = inner.project.clone() else {
+                return;
+            };
+            Memory {
+                project,
+                receipt: inner.receipt.clone(),
+            }
+        };
+        let (Some(path), Ok(text)) = (&self.memory, serde_json::to_string(&last)) else {
+            return;
+        };
+        if let Some(folder) = path.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        if let Err(e) = std::fs::write(path, text) {
+            tracing::warn!("the last project was not remembered: {e}");
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -156,10 +212,19 @@ impl App {
         if inner.mode == Mode::Auto || inner.allow_all {
             return true;
         }
+        let is_check = matches!(mutation, Mutation::Run { command } if inner
+            .project
+            .as_deref()
+            .and_then(find_check)
+            .is_some_and(|check| check.commands.contains(command)));
         inner.count += 1;
         inner.question = Some(Question {
             id: inner.count,
-            title: strip_controls(&title(mutation)),
+            title: if is_check {
+                "Run your project's own tests? This is how I know if something breaks.".to_string()
+            } else {
+                strip_controls(&title(mutation))
+            },
             detail: mutation.describe(),
         });
         inner.answer = None;
@@ -240,8 +305,23 @@ fn check_project(path: &Path) -> Result<PathBuf, String> {
         return Err("That is not a folder.".to_string());
     }
     let home = home().and_then(|h| h.canonicalize().ok());
-    if real.parent().is_none() || home.is_some_and(|h| h.starts_with(&real)) {
+    if real.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(&real)) {
         return Err("Choose the folder of one project, not your whole home folder or disk.".into());
+    }
+    let shared = [
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Pictures",
+        "Music",
+        "Movies",
+        "Videos",
+        "Library",
+        "AppData",
+        "OneDrive",
+    ];
+    if home.is_some_and(|h| shared.iter().any(|name| h.join(name) == real)) {
+        return Err("This folder holds many different things. Open one folder inside it.".into());
     }
     Ok(full)
 }
@@ -344,7 +424,7 @@ async fn need_key(State(app): State<Shared>, request: Request, next: Next) -> Re
         read_to_end(request).await;
         return refuse(
             StatusCode::UNAUTHORIZED,
-            "This page is no longer connected. Start the Triple M window again.",
+            "This page is no longer connected. Open Triple M again from its icon.",
         );
     }
     app.lock().last_seen = Instant::now();
@@ -366,7 +446,7 @@ async fn enter(State(app): State<Shared>, Json(body): Json<Enter>) -> Response {
     if !good {
         return refuse(
             StatusCode::UNAUTHORIZED,
-            "This link was already used. Start the Triple M window again.",
+            "Triple M is already open in another tab. If you closed it, open Triple M again from its icon.",
         );
     }
     inner.entry_code = None;
@@ -388,13 +468,16 @@ async fn state(State(app): State<Shared>) -> Json<Value> {
         "lines": inner.lines,
         "question": inner.question,
         "receipt": inner.receipt,
-        "undone": inner.undone.is_some(),
+        "check": inner.project.as_deref().and_then(find_check).map(|c| c.label()),
     }))
 }
 
 #[derive(Deserialize)]
 struct Goal {
     text: String,
+    /// Only look, for this one job, whatever the setting says.
+    #[serde(default)]
+    look: bool,
 }
 
 async fn goal(State(app): State<Shared>, Json(body): Json<Goal>) -> Response {
@@ -420,31 +503,42 @@ async fn goal(State(app): State<Shared>, Json(body): Json<Goal>) -> Response {
         inner.running = true;
         inner.allow_all = false;
         inner.receipt = None;
-        inner.undone = None;
         (root, client)
     };
     app.stop.store(false, Ordering::Relaxed);
     app.say("you", &text);
     std::thread::spawn(move || {
-        /// Marks the run as over even if it panics, so the page is never stuck.
-        struct Over(Shared);
-        impl Drop for Over {
-            fn drop(&mut self) {
-                let mut inner = self.0.lock();
-                inner.running = false;
-                inner.question = None;
-            }
-        }
         let over = Over(app);
-        work(&over.0, &root, &text, client.as_ref());
+        work(&over.0, &root, &text, body.look, client.as_ref());
+        over.0.remember();
     });
     Json(json!({})).into_response()
 }
 
-fn work(app: &App, root: &Path, goal: &str, client: &dyn ModelClient) {
+/// Turns the network's own words into something a person can act on.
+fn plain_reason(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if [
+        "failed to lookup",
+        "dns",
+        "network is unreachable",
+        "could not reach",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
+    {
+        "the AI model could not be reached. Check your internet connection, then try again."
+            .to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient) {
     let (mode, conversation) = {
         let inner = app.lock();
-        (inner.mode, inner.history.join("\n"))
+        let mode = if look { Mode::Look } else { inner.mode };
+        (mode, inner.history.join("\n"))
     };
     let config = AgentConfig {
         max_steps: if mode == Mode::Look {
@@ -491,7 +585,7 @@ fn work(app: &App, root: &Path, goal: &str, client: &dyn ModelClient) {
     if outcome.finished {
         app.say("agent", outcome.report.trim());
     } else {
-        let why = outcome.note.as_deref().unwrap_or("it stopped early");
+        let why = plain_reason(outcome.note.as_deref().unwrap_or("it stopped early"));
         if !outcome.steps.is_empty() {
             app.say("agent", outcome.report.trim());
         }
@@ -555,10 +649,10 @@ async fn mode(State(app): State<Shared>, Json(body): Json<SetMode>) -> Response 
     Json(json!({})).into_response()
 }
 
-/// Undoes the last run, or brings it back when it was undone. Both keep a copy first, so
-/// neither can lose work.
+/// Undoes the last run, or brings it back when it was undone. Files you changed since are left
+/// alone, and the agent's version is kept, so neither can lose work.
 async fn undo(State(app): State<Shared>) -> Response {
-    let (root, target) = {
+    let (root, mut receipt) = {
         let mut inner = app.lock();
         if inner.running {
             return refuse(
@@ -566,39 +660,34 @@ async fn undo(State(app): State<Shared>) -> Response {
                 "Wait until it is done, or stop it first.",
             );
         }
-        // The snapshot from before the run also knows which files the agent created, so going back
-        // to it removes them.
-        let target = inner.receipt.as_ref().map(|r| {
-            let original = r.snapshot.clone();
-            match (&inner.undone, &r.agent_version) {
-                (Some(_), Some(_)) | (None, None) => original,
-                (Some(changed), None) | (None, Some(changed)) => changed.clone(),
-            }
-        });
-        let (Some(root), Some(target)) = (inner.project.clone(), target) else {
+        let (Some(root), Some(receipt)) = (inner.project.clone(), inner.receipt.clone()) else {
             return refuse(StatusCode::BAD_REQUEST, "There is nothing to undo.");
         };
         inner.running = true;
-        (root, target)
+        (root, receipt)
     };
+    // Everything that ends the job is inside it: the page may be reloaded while it runs.
+    let over = Over(app);
     let done = tokio::task::spawn_blocking(move || {
-        let kept = snapshot::new_id();
-        snapshot::create_automatic(&root, &kept, snapshot::DEFAULT_LIMIT_BYTES)?;
-        snapshot::restore(&root, &target, true).map(|_| kept)
+        let app = &over.0;
+        let left = toggle(&root, &mut receipt, snapshot::DEFAULT_LIMIT_BYTES)?;
+        app.lock().receipt = Some(receipt);
+        app.remember();
+        if !left.is_empty() {
+            app.say(
+                "note",
+                format!(
+                    "Left alone, because they were changed since: {}.",
+                    left.join(", ")
+                ),
+            );
+        }
+        Ok::<(), String>(())
     })
     .await;
-    let mut inner = app.lock();
-    inner.running = false;
     match done {
-        Ok(Ok(kept)) => {
-            inner.undone = if inner.undone.is_some() {
-                None
-            } else {
-                Some(kept)
-            };
-            Json(json!({})).into_response()
-        }
-        Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Ok(())) => Json(json!({})).into_response(),
+        Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "That did not work."),
     }
 }
@@ -652,11 +741,16 @@ async fn project(State(app): State<Shared>, Json(body): Json<Folder>) -> Respons
             "Wait until it is done, or stop it first.",
         );
     }
+    // The receipt belongs to one project. Choosing the same one again keeps it.
+    let same_project = inner.project.as_ref() == Some(&path);
     inner.project = Some(path);
     inner.lines.clear();
     inner.history.clear();
-    inner.receipt = None;
-    inner.undone = None;
+    if !same_project {
+        inner.receipt = None;
+    }
+    drop(inner);
+    app.remember();
     Json(json!({})).into_response()
 }
 
@@ -689,7 +783,7 @@ async fn save_key(State(app): State<Shared>, Json(body): Json<NewKey>) -> Respon
             app.lock().groq_key = Some(key);
             Json(json!({})).into_response()
         }
-        Ok(Err(message)) => refuse(StatusCode::BAD_REQUEST, &message),
+        Ok(Err(message)) => refuse(StatusCode::BAD_REQUEST, &plain_reason(&message)),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "That did not work."),
     }
 }
@@ -728,7 +822,8 @@ pub fn run(root: Option<PathBuf>, open: bool) -> Result<()> {
             own.or_else(|| std::env::var(name).ok())
         })
     });
-    serve(project, make, |url| {
+    let memory = crate::setup::config_path().map(|p| p.with_file_name("last-window.json"));
+    serve(project, memory, make, |url| {
         println!("Triple M is open in your browser. Keep this window open while you use it.");
         if !open || !open_browser(url) {
             println!("Open this link yourself. It works once:\n  {url}");
@@ -737,14 +832,19 @@ pub fn run(root: Option<PathBuf>, open: bool) -> Result<()> {
     })
 }
 
-fn serve(project: Option<PathBuf>, make: MakeClient, ready: impl FnOnce(&str)) -> Result<()> {
+fn serve(
+    project: Option<PathBuf>,
+    memory: Option<PathBuf>,
+    make: MakeClient,
+    ready: impl FnOnce(&str),
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        let app = Arc::new(App::new(port, project, make)?);
+        let app = Arc::new(App::new(port, project, memory, make)?);
         let code = app.lock().entry_code.clone().unwrap_or_default();
         ready(&format!("http://127.0.0.1:{port}/#{code}"));
         let watched = app.clone();

@@ -192,7 +192,7 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -724,6 +724,10 @@ Try another way, or finish and explain."
                 .to_string(),
         );
     }
+    // The answer can take a while, and so can the check that runs before the first change.
+    if config.cancelled() {
+        return Err("The person stopped the run, so this change was not made.".to_string());
+    }
     if state.snapshot.is_none() {
         let id = snapshot::new_id();
         snapshot::create_automatic(root, &id, config.snapshot_limit).map_err(|e| {
@@ -738,7 +742,24 @@ Try another way, or finish and explain."
         }
         _ => None,
     };
-    let result = apply(root, &mutation)?;
+    let start = std::time::SystemTime::now();
+    let applied = apply(root, &mutation);
+    if let Some(id) = &state.snapshot {
+        // Also when it failed: a command that failed can still have changed files. Without this
+        // record an undo leaves the file alone and names it, which is the safe side to fail on.
+        let recorded = match &mutation {
+            Mutation::Run { .. } => {
+                snapshot::record_command(root, id, start, std::time::SystemTime::now())
+            }
+            Mutation::Write { path, .. }
+            | Mutation::Replace { path, .. }
+            | Mutation::Delete { path } => snapshot::record_change(root, id, path),
+        };
+        if let Err(e) = recorded {
+            tracing::warn!("a change was not recorded for undo: {e}");
+        }
+    }
+    let result = applied?;
     state.changes += 1;
     if let (Some((path, is_new)), Some(id)) = (written, &state.snapshot) {
         // The change is made either way: without this record a restore leaves the file in place

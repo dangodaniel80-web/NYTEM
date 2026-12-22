@@ -18,14 +18,17 @@ Triple M does not try to write more code than those tools. It is the one that ca
 4. **No marking its own homework.** If the agent changed the tests or how they are run, the
    receipt says so and does not call the work proven.
 5. **It says when it does not know.** A project with no check gets "not proven", never "done".
+6. **Only the run's own changes are put back.** triple-m records what the agent wrote and when its
+   commands ran. A file changed by anybody else is left alone and named.
 
 | Verdict | Before | After | What happens |
 |---|---|---|---|
 | Proven fixed | failed | passed | kept |
 | Still working | passed | passed | kept; the receipt says this proves nothing broke, not that the goal was met |
 | Still failing | failed | failed | kept, you decide |
-| Broke something | passed | failed | put back |
-| Not proven | no check, or tests were changed | | kept, you decide |
+| Broke something | passed | failed, or fewer tests pass | put back, then checked again |
+| Not proven | no tests, or the tests were changed | | kept, you decide |
+| Broke something (no tests) | links and data files fine | a new dead link or unreadable file | put back |
 
 Limits: a check proves only what it tests. A program the agent runs can change things outside
 the project, and putting files back does not undo that.
@@ -47,7 +50,8 @@ users are less likely to spot a bad change by reading it.
 | Another site frames the page to steal clicks | Framing is refused |
 | Your Groq key is read back | It can be saved, never fetched. It goes to Groq and your own settings file only |
 | The folder picker shows too much | It returns folder names only, never file names or contents, and needs the key |
-| The whole disk is chosen as a project | The home folder, anything above it and the disk itself are refused |
+| The whole disk is chosen as a project | The home folder, shared folders such as Documents, and the disk itself are refused |
+| A downloaded project brings its own false receipt | The last receipt is kept in your settings folder, never read from the project |
 | It is left running | It stops after 15 minutes with no page open |
 
 Not covered: a program already running as you can do anything you can. Browser extensions with

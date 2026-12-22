@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod agent;
 pub mod backlog;
+mod basic;
 pub mod capabilities;
 pub mod capability;
 pub mod checks;

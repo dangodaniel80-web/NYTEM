@@ -24,7 +24,7 @@ What is not: this is not a sandbox. An approved command runs with your own permi
 
 ## The browser window
 
-`triple-m window` runs a small server that only this computer can reach. Every request needs a secret key, and requests from other websites or addressed to another name are refused. The link works once. The page never treats file contents or the model's words as page code. The full list of threats and defences is in `docs/superpowers/specs/2026-12-22-proof-and-window-design.md`. It does not protect against a program that already runs as you, or a browser extension that may read every page.
+`triple-m window` runs a small server that only this computer can reach. Every request needs a secret key, and requests from other websites or addressed to another name are refused. The link works once. The page never treats file contents or the model's words as page code. The full list of threats and defences is in `docs/superpowers/specs/2026-12-22-proof-and-window-design.md`. The last project and its receipt are kept in your settings folder (`last-window.json`), so Undo still works after a restart. It does not protect against a program that already runs as you, or a browser extension that may read every page.
 
 ## The project's own check
 

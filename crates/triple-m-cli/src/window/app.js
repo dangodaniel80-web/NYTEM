@@ -17,6 +17,7 @@ let shownReceipt = "";
 let shownQuestion = 0;
 let shownLine = 0;
 let gone = false;
+let lookOnly = false;
 
 function make(tag, text, className) {
   const el = document.createElement(tag);
@@ -42,7 +43,7 @@ async function call(path, body) {
     response = await fetch(path, options);
   } catch {
     gone = true;
-    throw new Error("Triple M has stopped. Start the window again to go on.");
+    throw new Error("Triple M has stopped. Open it again from its icon to go on.");
   }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) gone = true;
@@ -63,9 +64,10 @@ async function act(work) {
 
 function measured(result) {
   if (!result) return "not run";
-  if (result.state === "passed") return "passed";
-  if (result.state === "failed") return "failed";
-  return "no answer";
+  const words = { passed: "passed", failed: "failed", timed_out: "took too long", no_tests: "nothing wrong" };
+  const word = words[result.state] || "no answer";
+  const total = (result.passed || 0) + (result.failed || 0);
+  return total ? `${word}\n${result.passed} of ${total} tests` : word;
 }
 
 function files(list) {
@@ -73,7 +75,7 @@ function files(list) {
   return list.slice(0, 5).join("\n") + (more > 0 ? `\nand ${more} more` : "");
 }
 
-function drawReceipt(receipt, undone, running) {
+function drawReceipt(receipt, running) {
   const box = $("receipt");
   box.hidden = !receipt;
   if (!receipt) {
@@ -84,12 +86,19 @@ function drawReceipt(receipt, undone, running) {
   const isNew = shownReceipt !== receipt.snapshot;
   shownReceipt = receipt.snapshot;
   box.className = tone + (isNew ? " new" : box.classList.contains("new") ? " new" : "");
-  $("verdict").textContent = title;
+  $("verdict").textContent = receipt.undone && !receipt.put_back ? "Undone" : title;
   // The heading already says the first few words.
   const heading = `${title}. `;
-  $("summary").textContent = receipt.summary.startsWith(heading)
+  const words = receipt.summary.startsWith(heading)
     ? receipt.summary.slice(heading.length)
     : receipt.summary;
+  if (receipt.put_back && !receipt.undone) {
+    $("summary").textContent = "You are using the changed version. The check failed with it.";
+  } else if (receipt.undone && !receipt.put_back) {
+    $("summary").textContent = "This job's changes were undone.";
+  } else {
+    $("summary").textContent = words;
+  }
   const facts = [
     ["Check", receipt.check || "none found"],
     ["Before", measured(receipt.before)],
@@ -99,9 +108,10 @@ function drawReceipt(receipt, undone, running) {
   if (receipt.created.length) facts.push(["Created", files(receipt.created)]);
   if (receipt.tests_changed.length) facts.push(["Tests changed", files(receipt.tests_changed)]);
   $("facts").replaceChildren(...facts.flatMap(([a, b]) => [make("dt", a), make("dd", b)]));
-  const canUndo = receipt.put_back ? "Use the changed version anyway" : "Undo these changes";
-  const canReturn = receipt.put_back ? "Put my files back" : "Bring the changes back";
-  $("undo").textContent = undone ? canReturn : canUndo;
+  if (receipt.not_ours.length) facts.push(["Not by me", files(receipt.not_ours)]);
+  const canUndo = receipt.put_back ? "Put my files back" : "Undo these changes";
+  const canReturn = receipt.put_back ? "Use the changed version anyway" : "Bring the changes back";
+  $("undo").textContent = receipt.undone ? canReturn : canUndo;
   $("undo").disabled = running;
 }
 
@@ -125,7 +135,7 @@ function drawQuestion(question) {
   shownQuestion = question.id;
   $("question-title").textContent = question.title;
   $("question-detail").textContent = question.detail;
-  $("question").querySelector("details").open = false;
+  $("question").querySelector("details").open = true;
   // Focus goes to the box, not to Yes: a key pressed while typing must not approve anything.
   $("question").focus();
 }
@@ -150,10 +160,13 @@ function draw(state) {
   $("send").textContent = state.running ? "Working" : "Start";
   $("stop").hidden = !state.running;
   $("mode").disabled = state.running;
-  if (document.activeElement !== $("mode")) $("mode").value = state.mode;
+  if (document.activeElement !== $("mode")) $("mode").value = lookOnly ? "look" : state.mode;
   drawLines(state.lines);
   drawQuestion(state.question);
-  drawReceipt(state.receipt, state.undone, state.running);
+  drawReceipt(state.receipt, state.running);
+  $("promise").textContent = state.check
+    ? `Before and after each job I run your tests: ${state.check}`
+    : "This project has no tests, so I can only check links and data files. You can always undo.";
 }
 
 async function refresh() {
@@ -196,8 +209,9 @@ $("goal-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (last.running) return;
   act(async () => {
-    await call("/api/goal", { text: $("goal").value });
+    await call("/api/goal", { text: $("goal").value, look: lookOnly });
     $("goal").value = "";
+    lookOnly = false;
   });
 });
 $("goal").addEventListener("keydown", (event) => {
@@ -209,6 +223,8 @@ $("goal").addEventListener("keydown", (event) => {
 for (const button of document.querySelectorAll(".ideas button")) {
   button.addEventListener("click", () => {
     $("goal").value = button.textContent;
+    lookOnly = "look" in button.dataset;
+    $("mode").value = lookOnly ? "look" : last.mode;
     $("goal").focus();
   });
 }
@@ -221,6 +237,7 @@ $("stop").addEventListener("click", () => act(() => call("/api/stop", {})));
 $("undo").addEventListener("click", () => act(() => call("/api/undo", {})));
 $("mode").addEventListener("change", () => {
   const mode = $("mode").value;
+  lookOnly = false;
   $("mode").blur();
   act(() => call("/api/mode", { mode }));
 });
