@@ -19,4 +19,4 @@ ctrlc = "3.5.3"
 dotenvy = "0.15.7"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-triple-m-core = { version = "0.1.0", path = "../triple-m-core" }
+triple-m-core = { version = "0.2.0", path = "../triple-m-core" }
