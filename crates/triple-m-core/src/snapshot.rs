@@ -1,10 +1,14 @@
 //! Snapshots: copies of the working tree, taken before an agent run and restored on request.
 //!
-//! A snapshot is stored under `.triple-m/snapshots/<id>/` with a `manifest.json` that
-//! records the SHA-256 and size of every file. Restore checks the stored copies against
-//! the manifest before it writes anything. Restore never deletes files.
+//! A snapshot is stored under `.triple-m/snapshots/<id>/`: the copies in `files/`, next to a
+//! `manifest.json` that records the SHA-256 and size of every file. Restore checks the stored
+//! copies against the manifest before it writes anything.
+//!
+//! When the agent creates a file, that is recorded in `created.json` in the same folder. Restore
+//! removes such a file only while it still holds exactly what the agent wrote. Any other file
+//! that is not in the snapshot is left alone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -21,7 +25,13 @@ pub const DEFAULT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
 const STORE: &str = ".triple-m/snapshots";
 const MANIFEST: &str = "manifest.json";
-const SCHEMA_VERSION: u32 = 1;
+/// The folder inside a snapshot that holds the copied files, so a project file named
+/// `manifest.json` cannot collide with the snapshot's own record.
+const FILES: &str = "files";
+/// Files the agent created after the snapshot was taken, with the hash of what it wrote.
+const CREATED: &str = "created.json";
+/// Version 1 kept the copies directly in the snapshot folder. It can still be restored.
+const SCHEMA_VERSION: u32 = 2;
 /// Never copied, at any depth: git data, build output, snapshots, and the local secrets file.
 /// Folders of downloaded or built files that a package manager can recreate are skipped too:
 /// copying them would fill the disk and stop the snapshot from being taken at all.
@@ -54,6 +64,10 @@ pub struct Manifest {
     pub schema_version: u32,
     pub id: String,
     pub created_unix: u64,
+    /// True when the agent took it by itself before its first change. Only these are ever
+    /// removed to make room for a new one.
+    #[serde(default)]
+    pub automatic: bool,
     pub files: Vec<ManifestEntry>,
 }
 
@@ -64,7 +78,10 @@ pub struct RestorePlan {
     pub to_write: Vec<String>,
     /// Files that already match the snapshot.
     pub unchanged: usize,
-    /// Files that exist now but are not in the snapshot. Restore leaves them alone.
+    /// Files the agent created since the snapshot, unchanged since then. Applying the restore
+    /// removes them.
+    pub to_remove: Vec<String>,
+    /// Other files that exist now but are not in the snapshot. Restore leaves them alone.
     pub kept: Vec<String>,
 }
 
@@ -79,12 +96,37 @@ pub fn new_id() -> String {
 /// Copies the working tree into a new snapshot. Fails, and leaves nothing behind, if the
 /// id is taken or the total size is over `limit_bytes`.
 pub fn create(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreError> {
+    create_inner(root, id, limit_bytes, false)
+}
+
+/// Like `create`, for the snapshot the agent takes before its first change. When the store is
+/// full, the oldest snapshots taken this way are removed to make room, so a project never
+/// reaches a point where the agent can no longer work. Snapshots you took yourself are kept.
+pub fn create_automatic(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreError> {
+    create_inner(root, id, limit_bytes, true)
+}
+
+fn create_inner(
+    root: &Path,
+    id: &str,
+    limit_bytes: u64,
+    automatic: bool,
+) -> Result<Manifest, CoreError> {
     let dir = snapshot_dir(root, id)?;
     if dir.exists() {
         return Err(CoreError::SnapshotExists(id.to_string()));
     }
-    if list(root)?.len() >= MAX_SNAPSHOTS {
-        return Err(CoreError::SnapshotLimit(MAX_SNAPSHOTS));
+    // How many must go before this one fits, and which ones may.
+    let existing = list(root)?;
+    let excess = (existing.len() + 1).saturating_sub(MAX_SNAPSHOTS);
+    let mut to_drop = Vec::new();
+    if excess > 0 {
+        if automatic {
+            to_drop = oldest_automatic(root, &existing, excess);
+        }
+        if to_drop.len() < excess {
+            return Err(CoreError::SnapshotLimit(MAX_SNAPSHOTS));
+        }
     }
     let sources = collect_files(root)?;
     let total: u64 = sources.iter().map(|(_, _, bytes)| *bytes).sum();
@@ -95,10 +137,11 @@ pub fn create(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreE
         });
     }
 
-    let written = (|| -> Result<Vec<ManifestEntry>, CoreError> {
+    keep_out_of_git(root)?;
+    let written = (|| -> Result<Manifest, CoreError> {
         let mut files = Vec::with_capacity(sources.len());
         for (rel, source, _) in &sources {
-            let target = dir.join(rel);
+            let target = dir.join(FILES).join(rel);
             let (sha256, bytes) = copy_and_hash(source, &target)?;
             files.push(ManifestEntry {
                 path: rel.clone(),
@@ -106,24 +149,33 @@ pub fn create(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreE
                 bytes,
             });
         }
-        Ok(files)
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            id: id.to_string(),
+            created_unix: unix_now(),
+            automatic,
+            files,
+        };
+        let text = serde_json::to_string_pretty(&manifest)?;
+        fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        write_file(&dir.join(MANIFEST), text.as_bytes())?;
+        Ok(manifest)
     })();
 
-    let files = match written {
-        Ok(files) => files,
+    let manifest = match written {
+        Ok(manifest) => manifest,
         Err(err) => {
             let _ = fs::remove_dir_all(&dir);
             return Err(err);
         }
     };
-    let manifest = Manifest {
-        schema_version: SCHEMA_VERSION,
-        id: id.to_string(),
-        created_unix: unix_now(),
-        files,
-    };
-    let text = serde_json::to_string_pretty(&manifest)?;
-    write_file(&dir.join(MANIFEST), text.as_bytes())?;
+    // Only now that the new snapshot is safely written.
+    for old in to_drop {
+        match fs::remove_dir_all(&old) {
+            Ok(()) => tracing::info!(path = %old.display(), "old automatic snapshot removed"),
+            Err(e) => tracing::warn!(path = %old.display(), "could not remove a snapshot: {e}"),
+        }
+    }
     tracing::info!(
         snapshot = id,
         files = manifest.files.len(),
@@ -131,6 +183,69 @@ pub fn create(root: &Path, id: &str, limit_bytes: u64) -> Result<Manifest, CoreE
         "snapshot written"
     );
     Ok(manifest)
+}
+
+/// The folders of the oldest snapshots the agent took by itself, at most `count`.
+fn oldest_automatic(root: &Path, ids: &[String], count: usize) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, String, PathBuf)> = ids
+        .iter()
+        .filter_map(|id| {
+            let dir = snapshot_dir(root, id).ok()?;
+            let manifest = read_manifest(&dir, id).ok()?;
+            manifest
+                .automatic
+                .then(|| (manifest.created_unix, id.clone(), dir))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().take(count).map(|(_, _, d)| d).collect()
+}
+
+/// Puts a `.gitignore` in `.triple-m` so `git add .` never commits snapshots, which can hold
+/// copies of files the project itself ignores.
+fn keep_out_of_git(root: &Path) -> Result<(), CoreError> {
+    let dir = root.join(".triple-m");
+    let ignore = dir.join(".gitignore");
+    if fs::symlink_metadata(&ignore).is_ok() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+    write_file(&ignore, b"*\n")
+}
+
+/// Records what the agent wrote to `rel` after snapshot `id` was taken, so a restore can remove
+/// it. `is_new` says the file did not exist before this write. A file that already existed and
+/// was not made by the agent is not recorded: it is someone else's, so a restore must not remove
+/// it. A file that is in the snapshot is not recorded either: a restore puts it back.
+pub fn record_created(root: &Path, id: &str, rel: &str, is_new: bool) -> Result<(), CoreError> {
+    let dir = snapshot_dir(root, id)?;
+    let manifest = read_manifest(&dir, id)?;
+    let cleaned = rel.trim().replace('\\', "/");
+    let plain: PathBuf = Path::new(&cleaned)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let path = checked_relative_path(&plain.to_string_lossy())?;
+    let key = relative(Path::new(""), &path);
+    if manifest.files.iter().any(|f| f.path == key) {
+        return Ok(());
+    }
+    let mut created = read_created(&dir)?;
+    if !is_new && !created.contains_key(&key) {
+        return Ok(());
+    }
+    created.insert(key, hash_file(&root.join(&path))?);
+    let text = serde_json::to_string_pretty(&created)?;
+    write_file(&dir.join(CREATED), text.as_bytes())
+}
+
+fn read_created(dir: &Path) -> Result<BTreeMap<String, String>, CoreError> {
+    let path = dir.join(CREATED);
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_err(&path, e))?;
+    Ok(serde_json::from_str(&text)?)
 }
 
 /// Snapshot ids in the store, sorted. Empty when no snapshot exists yet.
@@ -156,12 +271,17 @@ pub fn list(root: &Path) -> Result<Vec<String>, CoreError> {
 pub fn restore(root: &Path, id: &str, apply: bool) -> Result<RestorePlan, CoreError> {
     let dir = snapshot_dir(root, id)?;
     let manifest = read_manifest(&dir, id)?;
+    let (stored_root, created) = if manifest.schema_version == 1 {
+        (dir.clone(), BTreeMap::new())
+    } else {
+        (dir.join(FILES), read_created(&dir)?)
+    };
 
     let mut plan = RestorePlan::default();
     let mut copies = Vec::new();
     for entry in &manifest.files {
         let rel = checked_relative_path(&entry.path)?;
-        let stored = dir.join(&rel);
+        let stored = stored_root.join(&rel);
         if !stored.is_file() || hash_file(&stored)? != entry.sha256 {
             return Err(CoreError::SnapshotCorrupt(entry.path.clone()));
         }
@@ -175,9 +295,19 @@ pub fn restore(root: &Path, id: &str, apply: bool) -> Result<RestorePlan, CoreEr
     }
 
     let in_snapshot: BTreeSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
-    for (rel, _, _) in collect_files(root)? {
-        if !in_snapshot.contains(rel.as_str()) {
-            plan.kept.push(rel);
+    let mut removals = Vec::new();
+    for (rel, live, _) in collect_files(root)? {
+        if in_snapshot.contains(rel.as_str()) {
+            continue;
+        }
+        // `collect_files` lists only regular files inside the project and follows no links, so
+        // nothing named in `created.json` can reach outside it.
+        match created.get(&rel) {
+            Some(hash) if *hash == hash_file(&live)? => {
+                plan.to_remove.push(rel);
+                removals.push(live);
+            }
+            _ => plan.kept.push(rel),
         }
     }
 
@@ -193,7 +323,15 @@ pub fn restore(root: &Path, id: &str, apply: bool) -> Result<RestorePlan, CoreEr
             }
             fs::copy(stored, live).map_err(|e| io_err(live, e))?;
         }
-        tracing::info!(snapshot = id, written = copies.len(), "snapshot restored");
+        for live in &removals {
+            fs::remove_file(live).map_err(|e| io_err(live, e))?;
+        }
+        tracing::info!(
+            snapshot = id,
+            written = copies.len(),
+            removed = removals.len(),
+            "snapshot restored"
+        );
     }
     Ok(plan)
 }
@@ -230,7 +368,7 @@ fn read_manifest(dir: &Path, id: &str) -> Result<Manifest, CoreError> {
     }
     let text = fs::read_to_string(&path).map_err(|e| io_err(&path, e))?;
     let manifest: Manifest = serde_json::from_str(&text)?;
-    if manifest.schema_version != SCHEMA_VERSION || manifest.id != id {
+    if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version) || manifest.id != id {
         return Err(CoreError::SnapshotCorrupt(MANIFEST.to_string()));
     }
     Ok(manifest)
@@ -325,6 +463,12 @@ fn copy_and_hash(source: &Path, target: &Path) -> Result<(String, u64), CoreErro
             .write_all(&buffer[..read])
             .map_err(|e| io_err(target, e))?;
         total += read as u64;
+    }
+    // Keep the mode, so a script that could be run can still be run after a restore.
+    #[cfg(unix)]
+    {
+        let mode = input.metadata().map_err(|e| io_err(source, e))?;
+        fs::set_permissions(target, mode.permissions()).map_err(|e| io_err(target, e))?;
     }
     Ok((to_hex(hasher.finalize().as_slice()), total))
 }
@@ -487,7 +631,7 @@ mod tests {
         write(dir.path(), "a.txt", "hello");
         write(dir.path(), "b.txt", "other");
         create(dir.path(), "s1", DEFAULT_LIMIT_BYTES).unwrap();
-        write(dir.path(), ".triple-m/snapshots/s1/b.txt", "tampered");
+        write(dir.path(), ".triple-m/snapshots/s1/files/b.txt", "tampered");
         write(dir.path(), "a.txt", "changed");
         let err = restore(dir.path(), "s1", true).unwrap_err();
         assert!(matches!(err, CoreError::SnapshotCorrupt(ref p) if p == "b.txt"));
@@ -522,10 +666,11 @@ mod tests {
         write(dir.path(), "a.txt", "hello");
         create(dir.path(), "snap-x", DEFAULT_LIMIT_BYTES).unwrap();
         let store = dir.path().join(".triple-m/snapshots/snap-x");
-        let target = store.join(fake_path);
+        let files = store.join(FILES);
+        let target = files.join(fake_path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         // Read, then write: copying onto "a.txt:stream" while a.txt is open fails on Windows.
-        let bytes = fs::read(store.join("a.txt")).unwrap();
+        let bytes = fs::read(files.join("a.txt")).unwrap();
         fs::write(&target, bytes).unwrap();
         let manifest = store.join("manifest.json");
         let text = fs::read_to_string(&manifest)
@@ -591,5 +736,108 @@ mod tests {
         }
         let err = create(dir.path(), "one-too-many", DEFAULT_LIMIT_BYTES).unwrap_err();
         assert!(matches!(err, CoreError::SnapshotLimit(_)));
+    }
+
+    #[test]
+    fn a_project_file_named_manifest_json_is_restored() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "manifest.json", "{\"name\":\"my extension\"}");
+        write(dir.path(), "created.json", "mine");
+        create(dir.path(), "ext", DEFAULT_LIMIT_BYTES).unwrap();
+        write(dir.path(), "manifest.json", "broken");
+        restore(dir.path(), "ext", true).unwrap();
+        assert_eq!(
+            read(dir.path(), "manifest.json"),
+            "{\"name\":\"my extension\"}"
+        );
+        assert_eq!(read(dir.path(), "created.json"), "mine");
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_version_can_still_be_restored() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "a.txt", "changed");
+        write(dir.path(), ".triple-m/snapshots/old/a.txt", "hello");
+        write(
+            dir.path(),
+            ".triple-m/snapshots/old/manifest.json",
+            &format!(
+                r#"{{"schema_version":1,"id":"old","created_unix":1,"files":[{{"path":"a.txt","sha256":"{HELLO_SHA}","bytes":5}}]}}"#
+            ),
+        );
+        restore(dir.path(), "old", true).unwrap();
+        assert_eq!(read(dir.path(), "a.txt"), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_keeps_a_script_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "run.sh", "hello");
+        let path = dir.path().join("run.sh");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        create(dir.path(), "x", DEFAULT_LIMIT_BYTES).unwrap();
+        fs::remove_file(&path).unwrap();
+        restore(dir.path(), "x", true).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn snapshots_are_kept_out_of_git() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "a.txt", "hello");
+        create(dir.path(), "g", DEFAULT_LIMIT_BYTES).unwrap();
+        assert_eq!(read(dir.path(), ".triple-m/.gitignore"), "*\n");
+    }
+
+    #[test]
+    fn restore_removes_only_created_files_that_nobody_changed_since() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "a.txt", "hello");
+        create(dir.path(), "c", DEFAULT_LIMIT_BYTES).unwrap();
+        write(dir.path(), "new/agent.txt", "by the agent");
+        write(dir.path(), "edited.txt", "by the agent");
+        write(dir.path(), "mine.txt", "by me");
+        record_created(dir.path(), "c", "./new/agent.txt", true).unwrap();
+        record_created(dir.path(), "c", "edited.txt", true).unwrap();
+        // Somebody else's file that the agent only changed is not the agent's to remove.
+        record_created(dir.path(), "c", "mine.txt", false).unwrap();
+        record_created(dir.path(), "c", "a.txt", true).unwrap();
+        write(dir.path(), "edited.txt", "by the agent, then by me");
+
+        let plan = restore(dir.path(), "c", false).unwrap();
+        assert_eq!(plan.to_remove, ["new/agent.txt"]);
+        assert_eq!(plan.kept, ["edited.txt", "mine.txt"]);
+        assert!(dir.path().join("new/agent.txt").exists(), "a dry run");
+
+        restore(dir.path(), "c", true).unwrap();
+        assert!(!dir.path().join("new/agent.txt").exists());
+        assert_eq!(read(dir.path(), "a.txt"), "hello");
+        assert_eq!(read(dir.path(), "edited.txt"), "by the agent, then by me");
+        assert_eq!(read(dir.path(), "mine.txt"), "by me");
+    }
+
+    #[test]
+    fn a_full_store_drops_the_oldest_automatic_snapshot_but_never_yours() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "a.txt", "hello");
+        create(dir.path(), "a-mine", DEFAULT_LIMIT_BYTES).unwrap();
+        for i in 1..MAX_SNAPSHOTS {
+            create_automatic(dir.path(), &format!("auto-{i:03}"), DEFAULT_LIMIT_BYTES).unwrap();
+        }
+        // Yours are never dropped to make room for another of yours.
+        assert!(matches!(
+            create(dir.path(), "b-mine", DEFAULT_LIMIT_BYTES),
+            Err(CoreError::SnapshotLimit(_))
+        ));
+        create_automatic(dir.path(), "auto-new", DEFAULT_LIMIT_BYTES).unwrap();
+        let ids = list(dir.path()).unwrap();
+        assert_eq!(ids.len(), MAX_SNAPSHOTS);
+        assert!(ids.contains(&"a-mine".to_string()) && ids.contains(&"auto-new".to_string()));
+        assert!(!ids.contains(&"auto-001".to_string()));
     }
 }

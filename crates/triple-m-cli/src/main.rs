@@ -185,7 +185,7 @@ fn main() -> Result<()> {
     // Settings and keys may come from a .env file in the folder the command runs in.
     // Only the .env in the folder you run from. `dotenvy::dotenv()` would also search parent
     // folders, so a file you never saw could change your settings.
-    let _ = dotenvy::from_path(".env");
+    load_project_env(Path::new(".env"));
     // Then the key saved by `triple-m setup`. Real environment variables and the project .env
     // come first: dotenvy never overrides a variable that is already set.
     if let Some(saved) = setup::config_path() {
@@ -223,6 +223,30 @@ fn main() -> Result<()> {
         } => run_agent_command(&root, &goal, ask, !ask && !read_only, max_steps),
         Command::Explain { root } => run_explain(&root),
         Command::RulesReview { root } => run_rules_review(&root),
+    }
+}
+
+/// Whether a project's `.env` may set this variable. Only triple-m's own settings: the file
+/// belongs to the project, which you may have only just downloaded. Taking everything from it
+/// would let it set `HTTPS_PROXY` and `SSL_CERT_FILE` and so read your key on its way out, and
+/// would hand the project's own secrets to every command the agent runs.
+fn is_own_setting(name: &str) -> bool {
+    ["TRIPLE_M_", "GROQ_", "GEMINI_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || name == "RUST_LOG"
+}
+
+/// Reads triple-m's settings from a project's `.env`. A variable that is already set wins.
+fn load_project_env(path: &Path) {
+    let Ok(entries) = dotenvy::from_path_iter(path) else {
+        return;
+    };
+    // Lines that cannot be read are skipped: the file may hold things meant for other programs.
+    for (name, value) in entries.flatten() {
+        if is_own_setting(&name) && std::env::var_os(&name).is_none() {
+            std::env::set_var(&name, value);
+        }
     }
 }
 
@@ -303,16 +327,24 @@ fn restore(root: &Path, id: &str, yes: bool) -> Result<()> {
     let plan = snapshot::restore(root, id, yes)?;
     if !yes {
         println!("Dry run for snapshot {id}. Nothing was changed.");
-    } else if plan.to_write.is_empty() {
+    } else if plan.to_write.is_empty() && plan.to_remove.is_empty() {
         println!("Snapshot {id} already matches the tree. Nothing was changed.");
     } else {
         println!(
-            "Restored snapshot {id}: {} file(s) overwritten.",
-            plan.to_write.len()
+            "Restored snapshot {id}: {} file(s) put back, {} removed.",
+            plan.to_write.len(),
+            plan.to_remove.len()
         );
     }
     println!("  files to overwrite: {}", plan.to_write.len());
     for path in &plan.to_write {
+        println!("    {path}");
+    }
+    println!(
+        "  files the agent created, to remove: {}",
+        plan.to_remove.len()
+    );
+    for path in &plan.to_remove {
         println!("    {path}");
     }
     println!("  files already matching: {}", plan.unchanged);
@@ -323,7 +355,7 @@ fn restore(root: &Path, id: &str, yes: bool) -> Result<()> {
     for path in &plan.kept {
         println!("    {path}");
     }
-    if !yes && !plan.to_write.is_empty() {
+    if !yes && !(plan.to_write.is_empty() && plan.to_remove.is_empty()) {
         println!();
         println!("To make these changes, run again with --yes.");
     }
@@ -750,7 +782,7 @@ fn run_agent_command(
     }
     if let Some(id) = &outcome.snapshot {
         println!(
-            "To go back: triple-m restore {id} --root {} (add --yes to apply). Restore puts old files back but does not delete files the agent created, and it cannot undo what a program did outside the project.",
+            "To go back: triple-m restore {id} --root {} (add --yes to apply). Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran are left alone, and nothing outside the project can be undone.",
             root.display()
         );
     }
@@ -822,5 +854,26 @@ fn run_model_step(capability: Box<dyn Capability>, root: &Path, reason: &str) ->
             Ok(())
         }
         Err(message) => bail!("{id} failed: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_own_setting;
+
+    #[test]
+    fn a_project_env_file_sets_only_triple_m_settings() {
+        for yes in ["TRIPLE_M_PROVIDER", "GROQ_API_KEY", "GEMINI_MODEL"] {
+            assert!(is_own_setting(yes));
+        }
+        for no in [
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+            "PATH",
+            "DATABASE_URL",
+            "LD_PRELOAD",
+        ] {
+            assert!(!is_own_setting(no));
+        }
     }
 }

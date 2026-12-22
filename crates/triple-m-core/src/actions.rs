@@ -79,7 +79,7 @@ pub fn is_change_tool(name: &str) -> bool {
 }
 
 /// Names that can be neither read nor changed.
-fn is_protected_name(name: &str) -> bool {
+pub(crate) fn is_protected_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower == ".git" || lower == ".triple-m" {
         return true;
@@ -247,6 +247,9 @@ pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, Strin
     }
     let bytes = fs::read(&full).map_err(|e| format!("cannot read that file: {e}"))?;
     let text = String::from_utf8(bytes).map_err(|_| "that file is not text.".to_string())?;
+    // Done on the whole file, because a piece from the middle of a key has nothing in it that
+    // shows what it is.
+    let text = crate::secrets::mask_private_key_bodies(&text);
     let first = start.max(1);
     let total = text.lines().count();
     let mut out = String::new();
@@ -517,6 +520,124 @@ fn refused_program(name: &str, args: &[String]) -> Option<&'static str> {
     None
 }
 
+/// Whether a command that succeeded can count as proof that a change works. Commands that only
+/// look around, install, format or print a version succeed whatever the change did. This stops
+/// the easy way out; it cannot tell a real test from one that checks nothing.
+pub fn can_prove(command: &[String]) -> bool {
+    const LOOKS: &[&str] = &[
+        "ls", "dir", "tree", "pwd", "cd", "echo", "printf", "cat", "type", "more", "less", "head",
+        "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "find", "findstr", "fd", "which",
+        "where", "whoami", "file", "stat", "du", "df", "date", "true", "sleep", "git", "gh",
+        "mkdir", "touch", "cp", "copy", "mv", "move", "ln", "sed", "awk", "sort", "uniq", "cut",
+        "tr", "tee", "code", "open",
+    ];
+    // The first word after the program that says what a package manager or toolchain will do.
+    const NOT_CHECKS: &[&str] = &[
+        "add",
+        "install",
+        "i",
+        "ci",
+        "update",
+        "upgrade",
+        "fetch",
+        "get",
+        "remove",
+        "uninstall",
+        "list",
+        "ls",
+        "search",
+        "view",
+        "info",
+        "show",
+        "init",
+        "new",
+        "clean",
+        "fmt",
+        "format",
+        "help",
+        "version",
+        "env",
+        "metadata",
+        "tree",
+        "config",
+    ];
+    const TOOLCHAINS: &[&str] = &[
+        "cargo", "npm", "yarn", "pnpm", "pip", "pip3", "uv", "poetry", "gem", "bundle", "go",
+        "dotnet", "nuget", "rustup",
+    ];
+    let Some(program) = command.first() else {
+        return false;
+    };
+    let name = program_name(program);
+    let args = &command[1..];
+    if LOOKS.contains(&name.as_str()) {
+        return false;
+    }
+    if args.len() == 1
+        && matches!(
+            args[0].as_str(),
+            "--version" | "-V" | "-version" | "--help" | "-h"
+        )
+    {
+        return false;
+    }
+    if TOOLCHAINS.contains(&name.as_str()) {
+        let word = args
+            .iter()
+            .find(|a| !a.starts_with('-') && !a.starts_with('+'));
+        return word.is_some_and(|w| !NOT_CHECKS.contains(&w.as_str()));
+    }
+    // `python -m pip install x` is an install too.
+    !args
+        .windows(2)
+        .any(|w| w[0] == "-m" && matches!(w[1].as_str(), "pip" | "venv" | "ensurepip"))
+}
+
+/// Why a command may not name a protected file, such as `cat .env`: its output goes to the
+/// model. Reading `.env` with `read_file` is refused, so this closes the way around it.
+fn names_protected_file(root: &Path, command: &[String]) -> Option<String> {
+    let mut leaves_out = false;
+    for arg in command.iter().skip(1) {
+        // `--exclude-dir=.git`, `--exclude .env` and `!.env` keep a file out, which is fine.
+        let excludes = arg.starts_with('!')
+            || arg.starts_with("--exclude")
+            || arg.starts_with("--ignore")
+            || arg.starts_with("--skip");
+        let skip = excludes || leaves_out;
+        leaves_out = excludes && !arg.contains('=') && !arg.starts_with('!');
+        if skip {
+            continue;
+        }
+        // `--file=.env` and `HEAD:.env` name a file after a mark.
+        for piece in arg.split(['=', ':', ',']).chain([arg.as_str()]) {
+            let named = piece
+                .split(['/', '\\'])
+                .find(|part| is_protected_name(part));
+            if let Some(part) = named {
+                // Names such as `obj.key` are common in code, so an ending alone counts only
+                // when such a file is there.
+                let by_ending = !part.starts_with('.') && !part.starts_with("id_");
+                if !by_ending || fs::symlink_metadata(root.join(piece)).is_ok() {
+                    return Some(part.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The text left where a credential was removed must never be written into a file: it would
+/// replace the real value, which the model never saw.
+fn writes_placeholder(root: &Path, path: &str, text: &str) -> bool {
+    use crate::secrets::REDACTED;
+    text.contains(REDACTED)
+        && !confine(root, path)
+            .and_then(|full| read_text(&full))
+            .is_ok_and(|old| old.contains(REDACTED))
+}
+
+const PLACEHOLDER_MESSAGE: &str = "the text holds [REDACTED], which stands for a secret you were not shown. Writing it would destroy the real value. Use replace_text on other lines and leave the secret's line alone.";
+
 /// The program name used for the refusal list: the last path part, lower case, without `.exe`.
 fn program_name(program: &str) -> String {
     let last = program.rsplit(['/', '\\']).next().unwrap_or(program);
@@ -652,14 +773,21 @@ pub fn check_command_with(command: &[String], local_only: bool) -> Result<(), St
 /// run.
 pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
     match mutation {
-        Mutation::Write { path, .. } => {
+        Mutation::Write { path, content } => {
             let full = confine(root, path)?;
+            if writes_placeholder(root, path, content) {
+                return Err(PLACEHOLDER_MESSAGE.to_string());
+            }
             if fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
                 return Err("that path is a folder, not a file.".to_string());
             }
             Ok(())
         }
-        Mutation::Replace { path, old, .. } => {
+        Mutation::Replace { path, old, new } => {
+            confine(root, path)?;
+            if writes_placeholder(root, path, old) || writes_placeholder(root, path, new) {
+                return Err(PLACEHOLDER_MESSAGE.to_string());
+            }
             let text = read_text(&confine(root, path)?)?;
             match text.matches(old.as_str()).count() {
                 1 => Ok(()),
@@ -678,7 +806,15 @@ pub fn check_mutation(root: &Path, mutation: &Mutation) -> Result<(), String> {
             }
             Ok(())
         }
-        Mutation::Run { command } => check_command(command),
+        Mutation::Run { command } => {
+            check_command(command)?;
+            match names_protected_file(root, command) {
+                Some(name) => Err(format!(
+                    "the command names '{name}', which is protected (git data, secrets and keys), and its output would be sent to the model."
+                )),
+                None => Ok(()),
+            }
+        }
     }
 }
 
@@ -1155,5 +1291,113 @@ mod tests {
         ] {
             assert!(check_command_with(&cmd, true).is_ok(), "{cmd:?}");
         }
+    }
+
+    fn words(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn only_commands_that_check_something_are_proof() {
+        for yes in [
+            &["cargo", "test"][..],
+            &["cargo", "+nightly", "build"],
+            &["npm", "test"],
+            &["npm", "run", "build"],
+            &["pytest", "-v"],
+            &["pytest"],
+            &["python3", "test_shop.py"],
+            &["python", "-m", "unittest"],
+            &["node", "check.js"],
+            &["make"],
+            &["go", "vet", "./..."],
+        ] {
+            assert!(can_prove(&words(yes)), "{yes:?}");
+        }
+        for no in [
+            &["ls"][..],
+            &["git", "diff"],
+            &["cat", "a.txt"],
+            &["echo", "tests pass"],
+            &["cargo", "--version"],
+            &["cargo", "add", "serde"],
+            &["cargo", "fmt"],
+            &["npm", "install"],
+            &["python", "-m", "pip", "install", "x"],
+            &["python", "--version"],
+            &[],
+        ] {
+            assert!(!can_prove(&words(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_cannot_be_used_to_read_a_protected_file() {
+        let d = dir();
+        std::fs::write(d.path().join(".env"), "A=1").unwrap();
+        std::fs::write(d.path().join("server.key"), "k").unwrap();
+        let check = |parts: &[&str]| {
+            check_mutation(
+                d.path(),
+                &Mutation::Run {
+                    command: words(parts),
+                },
+            )
+        };
+        for no in [
+            &["cat", ".env"][..],
+            &["cat", "./sub/.env.local"],
+            &["git", "show", "HEAD:.env"],
+            &["tool", "--file=.env"],
+            &["cat", "server.key"],
+            &["cat", "/home/me/.ssh/id_rsa"],
+        ] {
+            assert!(check(no).is_err(), "{no:?}");
+        }
+        for yes in [
+            &["cat", ".env.example"][..],
+            &["grep", "-r", "--exclude-dir=.git", "x", "."],
+            &["grep", "-r", "--exclude", ".env", "x", "."],
+            &["node", "-e", "obj.key"],
+            &["cargo", "test"],
+        ] {
+            assert!(check(yes).is_ok(), "{yes:?}");
+        }
+    }
+
+    #[test]
+    fn a_removed_secret_is_never_written_over_the_real_one() {
+        let d = dir();
+        std::fs::write(d.path().join("c.py"), "KEY = 'real'\nx = 1\n").unwrap();
+        let write = |path: &str| Mutation::Write {
+            path: path.into(),
+            content: "[REDACTED]\nx = 2\n".into(),
+        };
+        assert!(check_mutation(d.path(), &write("c.py"))
+            .unwrap_err()
+            .contains("[REDACTED]"));
+        // A file that really holds that text can still be edited.
+        std::fs::write(d.path().join("doc.md"), "shows [REDACTED]\n").unwrap();
+        assert!(check_mutation(d.path(), &write("doc.md")).is_ok());
+    }
+
+    #[test]
+    fn no_piece_of_a_private_key_is_read_out_of_a_file() {
+        let d = dir();
+        let kind = "RSA PRIVATE KEY-----";
+        let body = "QUJD0123456789abcdefQUJD0123456789abcdefQUJD\n".repeat(200);
+        std::fs::write(
+            d.path().join("conf.txt"),
+            format!("before\n-----BEGIN {kind}\n{body}-----END {kind}\nafter\n"),
+        )
+        .unwrap();
+        for start in [1, 50, 100, 195] {
+            let out = read_file(d.path(), "conf.txt", start).unwrap();
+            assert!(!out.contains("QUJD"), "from line {start}: {out}");
+        }
+        // Line numbers stay right.
+        assert!(read_file(d.path(), "conf.txt", 204)
+            .unwrap()
+            .contains("after"));
     }
 }
