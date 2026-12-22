@@ -18,6 +18,8 @@ use crate::model::{
     ModelClient, STOPPED,
 };
 
+/// How long the first tiny question may take, when a model is chosen.
+const CHECK_LIMIT: Duration = Duration::from_secs(60);
 /// The most one reply may hold, hidden thinking included. This is what bounds the cost of a call.
 const STEP_REPLY_TOKENS: u32 = 16_000;
 const LONG_REPLY_TOKENS: u32 = 32_000;
@@ -159,6 +161,187 @@ pub const SERVICES: &[Service] = &[
         notice: "Free, and what Triple M reads stays on this computer. It needs a strong computer, with about 25 GB of memory to spare.",
     },
 ];
+
+/// One way to use a service: which model does the work.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub name: &'static str,
+    pub note: &'static str,
+    /// The model that does every step. `None` is the usual one, or the usual two.
+    pub model: Option<&'static str>,
+}
+
+const fn usual(name: &'static str, note: &'static str) -> Choice {
+    Choice {
+        name,
+        note,
+        model: None,
+    }
+}
+
+const fn alone(name: &'static str, model: &'static str, note: &'static str) -> Choice {
+    Choice {
+        name,
+        note,
+        model: Some(model),
+    }
+}
+
+/// Not every model a service has: the ones for writing code. Any other can be typed in.
+const NVIDIA_CHOICES: &[Choice] = &[
+    usual(
+        "Nemotron team",
+        "Recommended. Ultra plans, Lightning does the steps",
+    ),
+    alone(
+        "Nemotron 3 Ultra",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "NVIDIA's biggest, for every step",
+    ),
+    alone(
+        "Nemotron 3.5 Super",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "Middle size",
+    ),
+    alone(
+        "Nemotron 3.5 Lightning",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "Small. Better in the team than alone",
+    ),
+    alone(
+        "Nemotron 3 Nano Omni",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "Small. Needed many steps in testing",
+    ),
+    alone(
+        "Qwen4 35B",
+        "qwen/qwen4-35b-a3b",
+        "Small and quick, made by Alibaba",
+    ),
+    alone(
+        "Laguna XS 2.1",
+        "poolside/laguna-xs-2.1",
+        "Small, made for code by Poolside",
+    ),
+    alone(
+        "Inkling 2 Small",
+        "thinkingmachines/inkling-2-small",
+        "Slow in testing",
+    ),
+    alone(
+        "Step 5 Preview",
+        "stepfun-ai/step-5-preview",
+        "Did not answer in testing",
+    ),
+    alone(
+        "Kimi K3.1 Pro",
+        "moonshotai/kimi-k3.1-pro",
+        "Did not answer in testing",
+    ),
+    alone(
+        "MiniMax M3.1 Flash",
+        "minimaxai/minimax-m3.1-flash",
+        "Did not answer in testing",
+    ),
+    alone(
+        "GLM 5.3 Flash",
+        "z-ai/glm-5.3-flash",
+        "Did not answer in testing",
+    ),
+];
+const QWEN_CHOICES: &[Choice] = &[
+    usual(
+        "Qwen team",
+        "Recommended. Qwen4-Max plans, Qwen4-35B does the steps",
+    ),
+    alone("Qwen4-Max", "qwen4-max", "For hard problems. Costs more"),
+    alone("Qwen4-35B", "qwen4-35b-a3b", "The cheapest"),
+    alone(
+        "Qwen3.8-Max",
+        "qwen3.8-max",
+        "Heavy coding and maths. Costs the most",
+    ),
+    alone(
+        "Qwen3.8-27B",
+        "qwen3.8-27b",
+        "Better on your own computer than here",
+    ),
+];
+const DEEPSEEK_CHOICES: &[Choice] = &[
+    usual(
+        "DeepSeek team",
+        "Recommended. V4 Pro plans, V4.1 Flash does the steps",
+    ),
+    alone(
+        "DeepSeek V4 Pro",
+        "deepseek-v4-pro",
+        "For hard problems. Costs more",
+    ),
+    alone("DeepSeek V4.1 Flash", "deepseek-flash", "The cheapest"),
+];
+const LOCAL_CHOICES: &[Choice] = &[
+    usual(
+        "Qwen4 35B",
+        "Recommended. Needs about 25 GB of memory to spare",
+    ),
+    alone(
+        "Qwen3.8 27B",
+        "qwen3.8:27b",
+        "A smaller download, for one graphics card",
+    ),
+];
+const GROQ_CHOICES: &[Choice] = &[
+    usual(
+        "Groq team",
+        "Recommended. Qwen3.8 does the steps, GPT-OSS 120B plans and helps out",
+    ),
+    alone(
+        "GPT-OSS 120B",
+        crate::model::BACKUP_GROQ_MODEL,
+        "The biggest, for every step",
+    ),
+    alone(
+        "Qwen3.8 27B",
+        crate::model::DEFAULT_GROQ_MODEL,
+        "Alone, with nothing to take over",
+    ),
+    alone(
+        "GPT-OSS 20B",
+        crate::model::LIGHT_GROQ_MODEL,
+        "The smallest and quickest",
+    ),
+];
+
+/// The models to choose from. No service means Groq.
+pub fn choices(service: Option<&Service>) -> &'static [Choice] {
+    match service.map(|s| s.name) {
+        Some("nvidia") => NVIDIA_CHOICES,
+        Some("qwen") => QWEN_CHOICES,
+        Some("deepseek") => DEEPSEEK_CHOICES,
+        Some("local") => LOCAL_CHOICES,
+        _ => GROQ_CHOICES,
+    }
+}
+
+/// The settings that make a service use `model`, or its usual ones for `None`. A setting with no
+/// value has to be taken out: it would choose another model.
+pub fn model_settings(
+    service: Option<&'static Service>,
+    model: Option<&str>,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut settings = vec![
+        (
+            service.map_or("GROQ_MODEL", |s| s.model_setting),
+            model.map(str::to_string),
+        ),
+        // It picks a model too, for every service.
+        ("TRIPLE_M_POWER", None),
+    ];
+    if let Some(quick) = service.and_then(|s| s.quick.as_ref()) {
+        settings.push((quick.setting, model.map(|_| "off".to_string())));
+    }
+    settings
+}
 
 /// The service behind a `TRIPLE_M_PROVIDER` value, or `None` for the free cloud ones.
 pub fn service(provider: &str) -> Option<&'static Service> {
@@ -600,7 +783,16 @@ impl ServiceClient {
                 },
             );
             body[self.service.limit_field] = json!(16);
-            let (status, text) = self.send("/chat/completions", Some(&body), self.limit())?;
+            let sent = self.send("/chat/completions", Some(&body), CHECK_LIMIT);
+            let (status, text) = sent.map_err(|e| {
+                if is_timeout(&e.to_string()) {
+                    self.fail(format!(
+                        "'{model}' did not answer a small question within a minute, so it is too slow or too busy now. Choose another model."
+                    ))
+                } else {
+                    e
+                }
+            })?;
             if status != 200 {
                 return Err(self.fail(self.explain(model, status, &text)));
             }
@@ -610,7 +802,7 @@ impl ServiceClient {
 }
 
 /// Whether a model list names `model`. Ollama adds `:latest` to a name without a tag.
-fn lists_model(body: &str, model: &str) -> bool {
+pub(crate) fn lists_model(body: &str, model: &str) -> bool {
     let list: Value = serde_json::from_str(body).unwrap_or_default();
     list["data"].as_array().is_some_and(|models| {
         models
@@ -775,6 +967,36 @@ mod tests {
         assert!(said.contains("NVIDIA_MODEL"), "{said}");
         let other = c.in_time(Err(c.fail("no route".into())));
         assert!(other.unwrap_err().to_string().contains("no route"));
+    }
+
+    #[test]
+    fn every_choice_gives_exactly_the_model_it_names() {
+        let names = SERVICES.iter().map(Some).chain([None]);
+        for service in names {
+            let list = choices(service);
+            assert!(list[0].model.is_none(), "the usual one comes first");
+            assert_eq!(list.iter().filter(|c| c.model.is_none()).count(), 1);
+            let Some(service) = service else { continue };
+            for choice in list {
+                let mut settings = vec![("TRIPLE_M_POWER", "high"), (service.model_setting, "old")];
+                settings.extend(service.key_setting.map(|name| (name, "k")));
+                let chosen = model_settings(Some(service), choice.model);
+                settings.retain(|(name, _)| !chosen.iter().any(|(n, _)| n == name));
+                let new = chosen.iter().filter_map(|(n, v)| Some((*n, v.as_deref()?)));
+                settings.extend(new);
+                let c = client(service.name, &settings).unwrap();
+                assert_eq!(c.model, choice.model.unwrap_or(service.default_model));
+                let team = choice.model.is_none() && service.quick.is_some();
+                assert_eq!(c.planner().is_some(), team, "{}", choice.name);
+            }
+        }
+        assert_eq!(
+            model_settings(None, Some("m")),
+            [
+                ("GROQ_MODEL", Some("m".to_string())),
+                ("TRIPLE_M_POWER", None)
+            ]
+        );
     }
 
     #[test]
