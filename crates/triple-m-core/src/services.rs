@@ -40,9 +40,29 @@ pub struct Quick {
     /// Names another quick model, or `off` to let the big one do everything.
     pub setting: &'static str,
     pub default_model: &'static str,
-    /// Where the service looks for `enable_thinking`: among the template's settings, or at the
-    /// top of the request.
-    pub in_template: bool,
+    /// How this service is told not to think first.
+    no_thinking: NoThinking,
+}
+
+/// Every service has its own way to switch thinking off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoThinking {
+    /// `enable_thinking`, among the settings of the model's template.
+    Template,
+    /// `enable_thinking`, at the top of the request.
+    Flag,
+    /// `thinking`, with a type.
+    Type,
+}
+
+impl NoThinking {
+    fn field(self) -> (&'static str, Value) {
+        match self {
+            Self::Template => ("chat_template_kwargs", json!({"enable_thinking": false})),
+            Self::Flag => ("enable_thinking", json!(false)),
+            Self::Type => ("thinking", json!({"type": "disabled"})),
+        }
+    }
 }
 
 /// One service that speaks the common chat format.
@@ -82,10 +102,27 @@ pub const SERVICES: &[Service] = &[
         quick: Some(Quick {
             setting: "QWEN_FAST_MODEL",
             default_model: "qwen4-35b-a3b",
-            in_template: false,
+            no_thinking: NoThinking::Flag,
         }),
         paid: true,
         notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Triple M reads is sent to Alibaba Cloud.",
+    },
+    Service {
+        name: "deepseek",
+        label: "DeepSeek",
+        base: "https://api.deepseek.com",
+        key_setting: Some("DEEPSEEK_API_KEY"),
+        page: "https://platform.deepseek.com/api_keys",
+        model_setting: "DEEPSEEK_MODEL",
+        default_model: "deepseek-v4-pro",
+        limit_field: "max_tokens",
+        quick: Some(Quick {
+            setting: "DEEPSEEK_FAST_MODEL",
+            default_model: "deepseek-flash",
+            no_thinking: NoThinking::Type,
+        }),
+        paid: true,
+        notice: "Paid. DeepSeek takes what each job uses from the balance you put in. What Triple M reads is sent to DeepSeek, which keeps data in China and may train on it unless you opt out.",
     },
     Service {
         name: "nvidia",
@@ -99,7 +136,7 @@ pub const SERVICES: &[Service] = &[
         quick: Some(Quick {
             setting: "NVIDIA_FAST_MODEL",
             default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
-            in_template: true,
+            no_thinking: NoThinking::Template,
         }),
         paid: false,
         notice: "Free trial, for testing only. NVIDIA may use what is sent to improve its products, so do not use it with private or work code.",
@@ -401,10 +438,10 @@ impl ServiceClient {
             // Steps are short decisions. Less thinking is quicker, and cheaper where it is paid.
             let quick = self.service.quick.as_ref();
             match quick.filter(|_| self.quick() == Some(model)) {
-                Some(quick) if quick.in_template => {
-                    body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                Some(quick) => {
+                    let (name, value) = quick.no_thinking.field();
+                    body[name] = value;
                 }
-                Some(_) => body["enable_thinking"] = json!(false),
                 None => body["reasoning_effort"] = json!("low"),
             }
             body["response_format"] = json!({"type": "json_object"});
@@ -425,14 +462,16 @@ impl ServiceClient {
                 .any(|w| lower.contains(w))
             {
                 fields.remove("reasoning_effort");
-                fields.remove("chat_template_kwargs");
-                fields.remove("enable_thinking");
+                if let Some(quick) = &self.service.quick {
+                    fields.remove(quick.no_thinking.field().0);
+                }
             } else if lower.contains("response_format") || lower.contains("json") {
                 fields.remove("response_format");
             } else {
                 fields.remove("reasoning_effort");
-                fields.remove("chat_template_kwargs");
-                fields.remove("enable_thinking");
+                if let Some(quick) = &self.service.quick {
+                    fields.remove(quick.no_thinking.field().0);
+                }
                 fields.remove("response_format");
             }
             if fields.len() == before {
@@ -792,5 +831,25 @@ mod tests {
         // The same model twice is one model.
         let same = [("QWEN_API_KEY", "k"), ("QWEN_MODEL", "qwen4-35b-a3b")];
         assert!(client("qwen", &same).unwrap().planner().is_none());
+    }
+
+    #[test]
+    fn deepseek_plans_with_pro_and_works_with_flash() {
+        let c = client("deepseek", &[("DEEPSEEK_API_KEY", "k")]).unwrap();
+        assert_eq!(c.model_name(), "deepseek-flash, planned by deepseek-v4-pro");
+        assert!(c.meter.is_some(), "it costs money, so it is counted");
+        let mut tried = Vec::new();
+        let reply = c.chat_with("deepseek-flash", &request(), true, Duration::ZERO, |body| {
+            tried.push(body.clone());
+            Ok(match tried.len() {
+                1 => (422, "thinking: unknown field".into()),
+                _ => (200, "fine".into()),
+            })
+        });
+        assert_eq!(reply.unwrap(), "fine");
+        assert_eq!(tried[0]["thinking"]["type"], "disabled");
+        assert!(tried[0]["reasoning_effort"].is_null() && tried[1]["thinking"].is_null());
+        let empty = c.explain("deepseek-flash", 402, "Insufficient Balance");
+        assert!(empty.contains("no credit left"), "{empty}");
     }
 }

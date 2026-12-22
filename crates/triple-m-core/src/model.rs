@@ -828,10 +828,10 @@ pub fn client_from_settings(
         "groq" => Ok(Box::new(make_groq(&get, &groq_model()?)?)),
         "gemini" => Ok(Box::new(make_gemini(&get)?)),
         "anthropic" => Err(CoreError::Setting(
-            "Anthropic is disabled in this build. Use TRIPLE_M_PROVIDER=auto, groq, gemini, qwen, nvidia or local.".to_string(),
+            "Anthropic is disabled in this build. Use TRIPLE_M_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
         )),
         other => Err(CoreError::Setting(format!(
-            "TRIPLE_M_PROVIDER '{other}' is not known: use auto, groq, gemini, qwen, nvidia or local"
+            "TRIPLE_M_PROVIDER '{other}' is not known: use auto, groq, gemini, qwen, deepseek, nvidia or local"
         ))),
     }
 }
@@ -989,10 +989,14 @@ mod tests {
 
     #[test]
     fn a_paid_trial_or_local_model_is_only_used_when_it_is_named() {
-        let keys = [("QWEN_API_KEY", "k"), ("NVIDIA_API_KEY", "k")];
+        let keys = [
+            ("QWEN_API_KEY", "k"),
+            ("DEEPSEEK_API_KEY", "k"),
+            ("NVIDIA_API_KEY", "k"),
+        ];
         // With only those keys set, `auto` asks for a free one instead.
         assert!(client_from_settings(env(&keys)).is_err());
-        for name in ["qwen", "nvidia", "local"] {
+        for name in ["qwen", "deepseek", "nvidia", "local"] {
             let mut settings = keys.to_vec();
             settings.push(("TRIPLE_M_PROVIDER", name));
             assert_eq!(
@@ -1001,7 +1005,12 @@ mod tests {
             );
         }
         // Offline mode allows the one on this computer, and nothing else.
-        for (name, allowed) in [("qwen", false), ("nvidia", false), ("local", true)] {
+        for (name, allowed) in [
+            ("qwen", false),
+            ("deepseek", false),
+            ("nvidia", false),
+            ("local", true),
+        ] {
             let mut settings = keys.to_vec();
             settings.extend([("TRIPLE_M_PROVIDER", name), ("TRIPLE_M_LOCAL_ONLY", "1")]);
             assert_eq!(

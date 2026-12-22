@@ -132,7 +132,7 @@ enum Command {
 
     /// List the AI models, or switch: triple-m model local
     Model {
-        /// groq, qwen, nvidia or local. Leave it out to see the list.
+        /// groq, qwen, deepseek, nvidia or local. Leave it out to see the list.
         name: Option<String>,
     },
 
@@ -1013,7 +1013,7 @@ mod tests {
 
     #[test]
     fn a_project_cannot_turn_on_a_model_that_costs_money_or_moves_your_code() {
-        for value in ["qwen", "NVIDIA", " local ", "ollama"] {
+        for value in ["qwen", "DeepSeek", "NVIDIA", " local ", "ollama"] {
             assert!(!project_may_set("TRIPLE_M_PROVIDER", value), "{value}");
         }
         assert!(project_may_set("TRIPLE_M_PROVIDER", "groq"));
@@ -1021,6 +1021,8 @@ mod tests {
             "QWEN_API_KEY",
             "QWEN_MODEL",
             "QWEN_FAST_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_MODEL",
             "NVIDIA_API_KEY",
             "NVIDIA_FAST_MODEL",
             "TRIPLE_M_LOCAL_PORT",

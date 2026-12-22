@@ -41,7 +41,7 @@ To prove its work, triple-m runs the project's tests before and after the agent 
 
 ## Paid, trial and local models
 
-These are used only when you choose them, in the window or in your own settings file. `auto` never uses one, even as a backup. A project's `.env` cannot choose one, give its key or change its address, and it cannot move you from one to a cloud model. The addresses are fixed in the program. Each reply has a size limit, and the paid one stops at a daily number of tokens (`TRIPLE_M_DAILY_TOKENS`, 1,000,000 unless you change it). That counts tokens, not money: set a limit with the provider too.
+These are used only when you choose them, in the window or in your own settings file. `auto` never uses one, even as a backup. A project's `.env` cannot choose one, give its key or change its address, and it cannot move you from one to a cloud model. The addresses are fixed in the program. Each reply has a size limit, and the paid ones together stop at a daily number of tokens (`TRIPLE_M_DAILY_TOKENS`, 1,000,000 unless you change it). That counts tokens, not money: set a limit with the provider too.
 
 ## Local-only mode
 

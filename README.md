@@ -126,11 +126,12 @@ triple-m starts with a free cloud model, and nothing costs money unless you turn
 | `groq` | Groq (or Gemini) | Free | Groq or Google |
 | `local` | `qwen4:35b-a3b` with [Ollama](https://ollama.com) | Free | Stays on your computer |
 | `qwen` | Qwen4 Max plans, Qwen4 35B does the steps | **Paid** | Alibaba Cloud |
+| `deepseek` | DeepSeek V4 Pro plans, V4.1 Flash does the steps | **Paid** | DeepSeek, which keeps data in China |
 | `nvidia` | Nemotron 3 Ultra plans, Nemotron 3.5 Lightning does the steps | Free trial, for testing only | NVIDIA, which may use it to improve its products |
 
 - The paid, trial and local models are used only when you choose them, and a project cannot switch one on.
-- The paid model stops at a daily limit that you can set. `/status` shows today's use.
-- **Not tested yet with the real services:** the Qwen, NVIDIA and local models were tested against stand-ins only.
+- The paid models stop at a daily limit that you can set. `/status` shows today's use.
+- **Not tested yet with the real services:** the Qwen, DeepSeek, NVIDIA and local models were tested against stand-ins only.
 - Details, the Gemini setup and offline mode: [model settings](docs/GUIDE.md#model-settings).
 
 ## Prefer buttons? Use your browser

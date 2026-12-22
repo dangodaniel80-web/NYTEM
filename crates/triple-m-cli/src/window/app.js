@@ -31,6 +31,10 @@ const HOW = {
     ["To avoid surprise bills, turn on “Free Quota Only” there while you try it."],
     ["Create an API key, copy it and paste it here."],
   ],
+  deepseek: [
+    ["Open ", "https://platform.deepseek.com/api_keys", " and sign in. You pay first, so only what you put in can be used."],
+    ["Create an API key, copy it and paste it here."],
+  ],
   nvidia: [
     ["Open ", "https://build.nvidia.com", " and sign in."],
     ["Create an API key, copy it and paste it here."],

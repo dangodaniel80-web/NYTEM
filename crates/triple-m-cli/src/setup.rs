@@ -160,10 +160,10 @@ pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
             .map(|s| (s.name, format!("{}. {}", s.label, s.notice)));
         let groq = ("groq", "Free. The default. Sent to Groq.".to_string());
         for (name, what) in std::iter::once(groq).chain(services) {
-            let width = crate::chat::columns().saturating_sub(13);
+            let width = crate::chat::columns().saturating_sub(15);
             for (i, line) in crate::chat::fold(&what, width).iter().enumerate() {
                 let name = if i == 0 { name } else { "" };
-                println!("    {}  {line}", format!("{name:<6}").bold());
+                println!("    {}  {line}", format!("{name:<8}").bold());
             }
         }
         println!("  To switch, type for example: {call}model local");
