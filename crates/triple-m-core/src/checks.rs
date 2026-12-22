@@ -132,6 +132,24 @@ pub fn looks_like_secret_name(name: &str) -> bool {
     .any(|word| upper.contains(word))
 }
 
+/// On Windows, tools such as npm are `.cmd` files, which are not found by their bare name. This
+/// looks for them where the system would. Elsewhere the name is used as it is.
+fn find_program(program: &str) -> std::path::PathBuf {
+    if cfg!(windows) && !program.contains(['/', '\\', '.']) {
+        if let Some(found) = std::env::var_os("PATH").and_then(|path| find_in(&path, program)) {
+            return found;
+        }
+    }
+    std::path::PathBuf::from(program)
+}
+
+fn find_in(path: &std::ffi::OsStr, program: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| ["exe", "cmd", "bat"].map(|ext| dir.join(format!("{program}.{ext}"))))
+        .find(|file| file.is_file())
+}
+
 fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> CheckResult {
     let (program, args) = match spec.command.split_first() {
         Some(parts) => parts,
@@ -144,7 +162,7 @@ fn run_inner(spec: &CheckSpec, root: &Path, limit: Duration, scrub: bool) -> Che
         }
     };
     tracing::info!(check = %spec.name, "running check");
-    let mut command = Command::new(program);
+    let mut command = Command::new(find_program(program));
     command
         .args(args)
         .current_dir(root)
@@ -429,5 +447,25 @@ mod tests {
         }
         assert!(!looks_like_secret_name("PATH"));
         assert!(!looks_like_secret_name("HOME"));
+    }
+
+    #[test]
+    fn a_windows_script_is_found_on_the_path_and_exe_comes_first() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("tool.cmd"), "@echo off\r\necho hello-cmd\r\n").unwrap();
+        let path = d.path().as_os_str();
+        assert_eq!(find_in(path, "tool"), Some(d.path().join("tool.cmd")));
+        assert_eq!(find_in(path, "other"), None);
+        if cfg!(windows) {
+            let spec = CheckSpec {
+                name: "cmd".into(),
+                command: vec![d.path().join("tool.cmd").display().to_string()],
+            };
+            let result = run_check(&spec, d.path(), Duration::from_secs(20));
+            assert!(result.status.is_pass(), "{result:?}");
+            assert!(result.tail.join(" ").contains("hello-cmd"));
+        }
+        std::fs::write(d.path().join("tool.exe"), "").unwrap();
+        assert_eq!(find_in(path, "tool"), Some(d.path().join("tool.exe")));
     }
 }

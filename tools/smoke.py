@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the built triple-m binary in a fresh temporary folder and checks real behaviour.
 Needs no network and no model. Usage: smoke.py PATH_TO_BINARY"""
-import os, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile, threading, urllib.error, urllib.request
 
 BIN = os.path.abspath(sys.argv[1])
 failures = []
@@ -76,6 +76,29 @@ open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\
 open(os.path.join(hostile, "requirements.txt"), "w").write("\n")
 code, out = run(["check-deps", "requirements.txt"], hostile)
 check("a project .env cannot set anything else", "nope-planted" not in out, out)
+
+window = subprocess.Popen([BIN, "window", "--no-open", "--root", root], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
+timer = threading.Timer(30, window.kill)  # so a window that never prints its link cannot hang this
+timer.start()
+try:
+    seen, link = "", None
+    while not link:
+        line = window.stdout.readline()
+        if not line:
+            break
+        seen += line
+        link = re.search(r"(http://127\.0\.0\.1:\d+)/#\w+", line)
+    web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    page = web.open(link.group(1) + "/", timeout=10).read().decode() if link else ""
+    check("window serves its page on this computer", "Triple M" in page, seen)
+    try:
+        status = web.open(link.group(1) + "/api/state", timeout=10).status if link else 0
+    except urllib.error.HTTPError as error:
+        status = error.code
+    check("window refuses a request without the key", status == 401, str(status))
+finally:
+    timer.cancel()
+    window.kill()
 
 print("\n%d failed" % len(failures))
 sys.exit(1 if failures else 0)

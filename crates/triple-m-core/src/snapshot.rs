@@ -43,6 +43,9 @@ const SKIPPED_DIRS: &[&str] = &[
     ".venv",
     "venv",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
 ];
 /// The most snapshots one project may hold. Each one is a full copy, so an unattended caller
 /// cannot fill the disk by taking them forever.

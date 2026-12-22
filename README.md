@@ -101,6 +101,26 @@ cargo run -p triple-m-cli -- check-deps Cargo.toml
 - Only package names are sent, and only to those three registries. Requests go one at a time, one per second.
 - Behind a proxy that inspects HTTPS, set `SSL_CERT_FILE` to a PEM bundle that includes the proxy's certificate. That file then replaces the built-in public roots.
 
+## What makes it different: proven, or put back
+
+Most AI coding tools change your files and then tell you it worked. triple-m does not ask you to take the AI's word for it.
+
+- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, npm, Go and Python). After the last change it runs the same check again.
+- **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
+- **Broken work does not stay.** If the check passed before and fails after, your files are put back. The agent's version is kept as a snapshot.
+- **It cannot mark its own homework.** If the agent changed existing tests, the receipt says so and does not call the work proven.
+- **It says when it does not know.** No tests means "not proven", never "done".
+
+A check proves only what it tests. Putting files back does not undo things a program did outside your project. In read-only mode nothing changes, so there is no receipt.
+
+## Use it in your browser
+
+```bash
+triple-m window
+```
+
+This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
+
 ## Snapshots
 
 `snapshot` saves a copy of the working tree in `.triple-m/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore deletes nothing except files the agent wrote after that snapshot, and only while they are unchanged; the preview lists them. `.env`, `.git` and `target/` are never copied, and snapshots are kept out of git.
