@@ -22,6 +22,14 @@ What is enforced in code: paths must be relative and inside the project, with no
 
 What is not: this is not a sandbox. An approved command runs with your own permissions and may do things the program list does not name, or things a snapshot cannot undo. A model can be steered by text inside the files it reads (prompt injection). It is autonomous by default, so use it on work you can recover.
 
+## The browser window
+
+`triple-m window` runs a small server that only this computer can reach. Every request needs a secret key, and requests from other websites or addressed to another name are refused. The link works once. The page never treats file contents or the model's words as page code. The full list of threats and defences is in `docs/superpowers/specs/2026-12-22-proof-and-window-design.md`. It does not protect against a program that already runs as you, or a browser extension that may read every page.
+
+## The project's own check
+
+To prove its work, triple-m runs the project's tests before and after the agent changes something. Tests are code from the project, so in a project you did not write, look at them first. With `--ask` you are asked before they run. The refusal list applies to them too.
+
 ## Local-only mode
 
 `--local-only` / `TRIPLE_M_LOCAL_ONLY=1` refuses every model, registry lookups and known network-fetching install commands; no model is used at all. It cannot stop a program you let the agent run from using the network on its own.

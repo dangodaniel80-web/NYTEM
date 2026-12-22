@@ -77,7 +77,7 @@ fn read_secret(prompt: &str) -> Option<String> {
     result.map(|t| t.trim().to_string())
 }
 
-fn save_key(path: &PathBuf, key: &str) -> Result<()> {
+pub fn save_key(path: &std::path::Path, key: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

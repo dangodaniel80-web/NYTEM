@@ -15,10 +15,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use triple_m_core::actions::Mutation;
-use triple_m_core::agent::{
-    run_agent_with, AgentConfig, AgentEvent, MAX_AGENT_STEPS, MAX_CHANGE_STEPS,
-};
+use triple_m_core::agent::{AgentConfig, AgentEvent, MAX_AGENT_STEPS, MAX_CHANGE_STEPS};
 use triple_m_core::client_from_settings;
+use triple_m_core::proof::{run_proven, ProvenOutcome, Verdict};
 
 /// The colour themes, as red/green/blue. The first (coral) is the logo colour and the default.
 const THEMES: &[(&str, (u8, u8, u8))] = &[
@@ -503,7 +502,7 @@ fn run_goal(
     };
     ctl.stop.store(false, Ordering::Relaxed);
     ctl.running.store(true, Ordering::Relaxed);
-    let outcome = run_agent_with(
+    let ProvenOutcome { outcome, receipt } = run_proven(
         root,
         goal,
         client,
@@ -521,7 +520,12 @@ fn run_goal(
         *mode = Mode::Auto;
     }
     if outcome.finished || !outcome.steps.is_empty() {
-        remember(history, goal, &outcome.report);
+        // The measured verdict goes first: the agent's own words are not evidence.
+        let said = match &receipt {
+            Some(r) => format!("[{}] {}", r.summary, outcome.report),
+            None => outcome.report.clone(),
+        };
+        remember(history, goal, &said);
     }
 
     // A plain answer, with no tool used, is shown as a chat message.
@@ -549,7 +553,7 @@ fn run_goal(
 
     println!();
     rule();
-    println!("  {}", "Report".bold().with(accent()));
+    println!("  {}", "What the agent says".bold().with(accent()));
     println!();
     for line in triple_m_core::secrets::strip_controls(outcome.report.trim()).lines() {
         println!("  {line}");
@@ -566,7 +570,27 @@ fn run_goal(
         )
         .dark_grey()
     );
-    if let Some(id) = &outcome.snapshot {
+    if let Some(receipt) = &receipt {
+        println!();
+        for line in receipt.render().lines() {
+            if line.trim_start().starts_with("verdict") {
+                let shown = line.to_string().bold();
+                println!(
+                    "  {}",
+                    match receipt.verdict {
+                        Verdict::ProvenFixed | Verdict::StillWorking => shown.green(),
+                        Verdict::Broke => shown.red(),
+                        Verdict::StillFailing | Verdict::NotProven => shown.yellow(),
+                    }
+                );
+            } else {
+                println!("  {line}");
+            }
+        }
+        println!();
+    }
+    let put_back = receipt.as_ref().is_some_and(|r| r.put_back);
+    if let Some(id) = outcome.snapshot.as_ref().filter(|_| !put_back) {
         println!(
             "  {} go back with {}",
             "●".blue(),
