@@ -1,0 +1,27 @@
+name: release again
+
+# GitHub cancels a job when it finds no free machine for it within about 15 minutes. That happens
+# with Macs, and the release then has no Mac download. This starts the failed parts of a release
+# again, up to four tries in all. It runs nothing from the release itself.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  again:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start the failed parts again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
