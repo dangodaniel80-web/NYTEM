@@ -2,10 +2,10 @@ const $ = (id) => document.getElementById(id);
 const money = (cents) => `$${(cents / 100).toFixed(2)}`;
 const view = { q: '', category: '', sort: 'name', page: 1 };
 
-// Makes an element. Text is always added as text, never as HTML.
+// Makes an element. Text is always added as text, never as HTML, and null adds nothing.
 function el(tag, props = {}, ...children) {
   const element = Object.assign(document.createElement(tag), props);
-  element.append(...children);
+  element.append(...children.filter((child) => child !== null));
   return element;
 }
 
