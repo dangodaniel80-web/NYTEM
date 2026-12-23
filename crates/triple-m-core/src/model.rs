@@ -185,6 +185,34 @@ pub(crate) fn is_timeout(message: &str) -> bool {
 thread_local! {
     /// Set while this thread works for a person who can press stop.
     static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    /// Set while this thread asks for something that is not worth a long wait.
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Asks a model for something the work can go on without. After `limit`, with every new try
+/// included, it is no longer waited for, and the error says so.
+pub(crate) fn in_time(
+    limit: Duration,
+    ask: impl FnOnce() -> Result<String, CoreError>,
+) -> Result<String, CoreError> {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _restore = Restore(DEADLINE.replace(Some(Instant::now() + limit)));
+    ask().map_err(|e| match e {
+        CoreError::Model { provider, .. } if is_late() => CoreError::Model {
+            provider,
+            message: format!("timeout: no answer in {} seconds", limit.as_secs()),
+        },
+        other => other,
+    })
+}
+
+fn is_late() -> bool {
+    DEADLINE.get().is_some_and(|end| Instant::now() >= end)
 }
 
 /// Runs `work`. While it runs, a wait for a model on this thread ends as soon as `stop` is set.
@@ -200,12 +228,14 @@ pub(crate) fn stoppable<T>(stop: Option<Arc<AtomicBool>>, work: impl FnOnce() ->
     work()
 }
 
+/// Whether to wait no longer: the person pressed stop, or the time for it is over.
 pub(crate) fn stop_asked() -> bool {
-    STOP.with(|s| {
-        s.borrow()
-            .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::Relaxed))
-    })
+    is_late()
+        || STOP.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        })
 }
 
 /// Sleeps, but not after a stop.
@@ -228,7 +258,7 @@ const STOP_CHECK: Duration = Duration::from_millis(50);
 pub(crate) fn unless_stopped<T: Send + 'static>(
     send: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    if STOP.with(|s| s.borrow().is_none()) {
+    if DEADLINE.get().is_none() && STOP.with(|s| s.borrow().is_none()) {
         return Some(send());
     }
     if stop_asked() {
@@ -1022,6 +1052,27 @@ mod tests {
             system: "Review the change.".into(),
             user: "diff text".into(),
         }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_needed_is_only_waited_for_so_long() {
+        let started = Instant::now();
+        let late = in_time(Duration::from_millis(80), || {
+            let answer = unless_stopped(|| {
+                std::thread::sleep(Duration::from_secs(5));
+                "too late".to_string()
+            });
+            answer.ok_or_else(|| CoreError::Model {
+                provider: "x".to_string(),
+                message: STOPPED.to_string(),
+            })
+        });
+        assert!(is_timeout(&late.unwrap_err().to_string()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // The limit is gone after it, and an answer in time comes back as it is.
+        assert!(!stop_asked());
+        let quick = in_time(Duration::from_secs(60), || Ok("plan".to_string()));
+        assert_eq!(quick.unwrap(), "plan");
     }
 
     #[test]

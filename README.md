@@ -6,11 +6,11 @@ Triple M (`triple-m`) is a free AI agent that changes your project, checks it, a
 
 Most AI coding tools change your files and then tell you it worked. triple-m does not ask you to take the AI's word for it.
 
-- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, npm, Go and Python). After the last change it runs the same check again.
+- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
 - **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
 - **Broken work does not stay.** If the check passed before and fails after, the agent gets one more try. If it still fails, or fewer tests pass than before, your files are put back and checked again. The agent's version is kept as a snapshot.
 - **Your own edits are safe.** Files you change while it works, or after it, are left alone and named.
-- **It watches for easy ways out.** If existing tests, their settings or the number of tests changed for the worse, the work is not called proven. New tests are fine: the receipt says how many were added, and that the AI wrote them. For a test file that was there before, it can only tell this in Python. In other languages, adding to such a file still counts as changing it.
+- **It watches for easy ways out.** If existing tests, their settings or the number of tests changed for the worse, the work is not called proven. New tests are fine: the receipt says how many were added, and that the AI wrote them. This also works when they are added to a test file that was there before, in JavaScript and TypeScript, Python, Rust, Go, Java, Kotlin, C#, C and C++, Ruby, PHP, Swift, Elixir and Dart, as long as nothing else in that file changed and the test tool says how many tests ran. If not, or in another language, it asks you to look.
 - **It says when it does not know.** No tests means "not proven", never "done". A project without tests, such as a simple website, still gets basic checks: links that lead nowhere and data files that cannot be read.
 - **Its commands are kept in the project.** On Linux and Mac they run in a sandbox: they cannot write elsewhere or read your keys. Windows does not have this yet.
 
