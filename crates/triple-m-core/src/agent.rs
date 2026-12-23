@@ -29,7 +29,8 @@ use crate::actions::{
 use crate::capabilities::{dependency_check_report, rules_check_report};
 use crate::explain::explain_repo;
 use crate::explain::{split_sections, untracked_files};
-use crate::model::{ChatRequest, ModelClient, MAX_MODEL_CALLS_PER_RUN};
+use crate::model::{in_time, is_timeout, ChatRequest, ModelClient, MAX_MODEL_CALLS_PER_RUN};
+use crate::proof::touches_old_tests;
 use crate::review::{cap, git_diff, review_repo};
 use crate::rules_review::{gather_rules, review_rules, RULE_FILES};
 use crate::secrets::redact;
@@ -288,7 +289,9 @@ Work like a careful engineer. Understand before you change: read the relevant fi
 cause, not just the symptom. Make the smallest change that solves the goal, one thing at a time. \
 Prove it: run the tests or the build after every change, and never say something works unless a \
 command you ran showed it. If a check fails, read the failure and fix the cause; do not weaken or \
-delete a test to make it pass. In your report say what you changed, what you ran, and what it \
+delete a test to make it pass. When you add tests to a file that has some, put them in a group of \
+their own with their own data, and leave every line that is there as it is, also what the old tests \
+share: only then can it be shown that the old tests still pass. In your report say what you changed, what you ran, and what it \
 showed, and be plain about anything you could not verify.\n",
         );
     } else {
@@ -751,6 +754,13 @@ pub fn default_change_steps(client: &dyn ModelClient) -> usize {
 const EARLY_PLAN_STEP: usize = 10;
 /// How many plans one run may ask for: the first, and new ones after a failed check.
 const MAX_PLANS: usize = 3;
+/// Added to the result of an edit that did more to a test file than add tests.
+const OLD_TESTS_CHANGED: &str = "\nBut this file now differs in lines that the old tests need, such \
+as a list, a setup or a test that was there. Then nobody can tell whether the old tests still pass. \
+Unless the goal asks for exactly that, put those lines back as they were now, and write the new \
+tests in a group of their own, with their own data.";
+/// The longest wait for a plan. A strong model that is not overloaded needs about 20 seconds.
+const PLAN_LIMIT: Duration = Duration::from_secs(75);
 /// The longest plan that is kept for a model with a small allowance.
 const PLAN_LIMIT_BYTES: usize = 1_500;
 const PLAN_LINE: &str = "Write the plan now.";
@@ -883,6 +893,8 @@ struct ChangeState {
     unverified: bool,
     /// The agent has already been told once to verify before finishing.
     verify_asked: bool,
+    /// Test files for which the agent was told that it changed old tests.
+    warned_tests: Vec<String>,
 }
 
 /// Runs one tool that looks at files or changes them. Only called when an approver was given.
@@ -1008,6 +1020,15 @@ Try another way, or finish and explain."
         state.edits += 1;
         state.unverified = true;
     }
+    // Said right away, when it is easy to put right, and once for each file.
+    if let (Mutation::Write { path, .. } | Mutation::Replace { path, .. }, Some(id)) =
+        (&mutation, &state.snapshot)
+    {
+        if !state.warned_tests.contains(path) && touches_old_tests(root, id, path) {
+            state.warned_tests.push(path.clone());
+            return Ok(format!("{result}{OLD_TESTS_CHANGED}"));
+        }
+    }
     Ok(result)
 }
 
@@ -1068,6 +1089,7 @@ fn run_steps(
         check_failed: false,
         unverified: false,
         verify_asked: false,
+        warned_tests: Vec::new(),
     };
     let who = || {
         (
@@ -1302,7 +1324,7 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                         system: PLAN_SYSTEM.to_string(),
                         user: build_user_with(&goal_only, &context, &steps, budget, PLAN_LINE),
                     };
-                    match client.plan(&request) {
+                    match in_time(PLAN_LIMIT, || client.plan(&request)) {
                         Ok(plan) => {
                             // A plan made on the way does not replace the one before the first edit.
                             plan_due = !edit && state.edits == 0;
@@ -1319,7 +1341,13 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                             return stopped_outcome(steps, calls, removed, state);
                         }
                         // The plan is a help, not a must. It is asked for again at the next edit.
-                        Err(e) => tracing::warn!("no plan: {e}"),
+                        // But one that did not come in time would only cost the same wait again.
+                        Err(e) => {
+                            if is_timeout(&e.to_string()) {
+                                plans = MAX_PLANS;
+                            }
+                            tracing::warn!("no plan: {e}");
+                        }
                     }
                 }
                 on_event(&AgentEvent::Decided {
@@ -2895,5 +2923,93 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "two\n"
         );
+    }
+
+    #[test]
+    fn a_plan_that_did_not_come_in_time_is_not_waited_for_again() {
+        struct Late(Script, std::sync::atomic::AtomicUsize);
+        impl ModelClient for Late {
+            fn provider(&self) -> &str {
+                "late"
+            }
+            fn complete(&self, request: &ChatRequest) -> Result<String, CoreError> {
+                self.0.complete(request)
+            }
+            fn planner(&self) -> Option<&str> {
+                Some("strong")
+            }
+            fn plan(&self, _: &ChatRequest) -> Result<String, CoreError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Err(CoreError::Model {
+                    provider: "late".to_string(),
+                    message: "timeout: global".to_string(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\nthree\n").unwrap();
+        let second = EDIT.replace("one", "three").replace("two", "four");
+        let late = Late(
+            Script::new(&[EDIT, &second, FINISH, FINISH]),
+            Default::default(),
+        );
+        let config = AgentConfig {
+            max_steps: MAX_CHANGE_STEPS,
+            retry_wait: Duration::ZERO,
+            ..AgentConfig::default()
+        };
+        let mut yes = |_: &Mutation| true;
+        let out = run_agent_with(
+            dir.path(),
+            "fix it",
+            &late,
+            &config,
+            &mut |_| {},
+            Some(&mut yes),
+        );
+        assert!(out.finished);
+        let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        assert_eq!(text, "two\nfour\n");
+        assert_eq!(late.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_edit_of_old_tests_is_mentioned_once_and_added_tests_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = "const list = [1];\n\ntest('a', () => {\n  f(list);\n});\n";
+        std::fs::write(dir.path().join("a.test.js"), old).unwrap();
+        let edit = |old: &str, new: &str| {
+            serde_json::json!({"action": "replace_text", "path": "a.test.js", "old": old, "new": new, "reason": "x"})
+                .to_string()
+        };
+        let client = Script::new(&[
+            &edit(
+                "const list",
+                "test('b', () => {\n  f([2]);\n});\n\nconst list",
+            ),
+            &edit("list = [1]", "list = [1, 2]"),
+            &edit("list = [1, 2]", "list = [1, 3]"),
+            FINISH,
+            FINISH,
+        ]);
+        let config = AgentConfig {
+            max_steps: MAX_CHANGE_STEPS,
+            retry_wait: Duration::ZERO,
+            ..AgentConfig::default()
+        };
+        let mut yes = |_: &Mutation| true;
+        let out = run_agent_with(
+            dir.path(),
+            "x",
+            &client,
+            &config,
+            &mut |_| {},
+            Some(&mut yes),
+        );
+        let told: Vec<bool> = out.steps[..3]
+            .iter()
+            .map(|s| s.observation.contains("lines that the old tests need"))
+            .collect();
+        assert_eq!(told, [false, true, false]);
     }
 }

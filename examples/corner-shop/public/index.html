@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Corner Shop</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Corner Shop</h1>
+      <input id="search" type="search" placeholder="Search the shelves" aria-label="Search" />
+      <select id="sort" aria-label="Sort">
+        <option value="name">Name</option>
+        <option value="price-low">Price, low to high</option>
+        <option value="price-high">Price, high to low</option>
+      </select>
+    </header>
+    <main>
+      <section aria-label="Products">
+        <nav id="categories" aria-label="Categories"></nav>
+        <div id="shelf"></div>
+        <nav id="pages" aria-label="Pages"></nav>
+      </section>
+      <aside aria-label="Your cart">
+        <h2>Your cart</h2>
+        <div id="cart"></div>
+        <form id="coupon">
+          <input name="code" placeholder="Coupon code" aria-label="Coupon code" required />
+          <button>Use coupon</button>
+        </form>
+        <form id="checkout">
+          <input name="name" placeholder="Name" aria-label="Name" required />
+          <input name="email" type="email" placeholder="Email" aria-label="Email" required />
+          <input name="address" placeholder="Address" aria-label="Address" required />
+          <button class="main">Place order</button>
+        </form>
+        <p id="message" role="status"></p>
+      </aside>
+    </main>
+    <script type="module" src="/shop.js"></script>
+  </body>
+</html>

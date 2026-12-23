@@ -22,7 +22,9 @@ use crate::agent::{
     SECOND_TRY_BYTES,
 };
 use crate::basic;
-use crate::checks::{parse_checks, run_check_full, CheckSpec, CheckStatus, CHECKS_FILE};
+use crate::checks::{
+    parse_checks, run_check_full, worth_reading, CheckSpec, CheckStatus, CHECKS_FILE,
+};
 use crate::model::{local_only, ModelClient};
 use crate::review::cap;
 use crate::snapshot::{self, Change};
@@ -90,7 +92,11 @@ pub fn find_check(root: &Path) -> Option<ProjectCheck> {
         }
     }
     if root.join("go.mod").is_file() {
-        return Some(ProjectCheck::new(&["go", "test", "./..."], String::new()));
+        // Without -v it does not say how many tests ran.
+        return Some(ProjectCheck::new(
+            &["go", "test", "-v", "./..."],
+            String::new(),
+        ));
     }
     if has_python_tests(root) || has_python_tests(&root.join("tests")) {
         let python = if cfg!(windows) { "python" } else { "python3" };
@@ -98,6 +104,69 @@ pub fn find_check(root: &Path) -> Option<ProjectCheck> {
             &[python, "-m", "pytest", "-q"],
             String::new(),
         ));
+    }
+    other_languages(root)
+}
+
+/// The usual test command of the languages that have one.
+fn other_languages(root: &Path) -> Option<ProjectCheck> {
+    let has = |name: &str| root.join(name).exists();
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let ends = |endings: &[&str]| {
+        fs::read_dir(root).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                endings.iter().any(|end| name.ends_with(end))
+            })
+        })
+    };
+    let simple = |command: &[&str]| Some(ProjectCheck::new(command, String::new()));
+    if has("pom.xml") {
+        return simple(&["mvn", "-B", "test"]);
+    }
+    if has("build.gradle") || has("build.gradle.kts") {
+        return match (cfg!(windows), has("gradlew.bat"), has("gradlew")) {
+            (true, true, _) => simple(&["./gradlew.bat", "test"]),
+            (false, _, true) => simple(&["./gradlew", "test"]),
+            _ => simple(&["gradle", "test"]),
+        };
+    }
+    if ends(&[".sln", ".slnx", ".csproj", ".fsproj"]) {
+        return simple(&["dotnet", "test"]);
+    }
+    if has("mix.exs") {
+        return simple(&["mix", "test"]);
+    }
+    if has("Package.swift") {
+        return simple(&["swift", "test"]);
+    }
+    if has("pubspec.yaml") && has("test") {
+        let flutter = read("pubspec.yaml").contains("sdk: flutter");
+        return simple(&[if flutter { "flutter" } else { "dart" }, "test"]);
+    }
+    if has("Gemfile") && has("spec") {
+        return simple(&["bundle", "exec", "rspec"]);
+    }
+    if has("Gemfile") && has("test") && has("bin/rails") {
+        return simple(&["bundle", "exec", "rails", "test"]);
+    }
+    if has("Gemfile") && has("test") && has("Rakefile") {
+        return simple(&["bundle", "exec", "rake", "test"]);
+    }
+    if has("phpunit.xml") || has("phpunit.xml.dist") {
+        return simple(&["php", "vendor/bin/phpunit"]);
+    }
+    let cmake = read("CMakeLists.txt");
+    if cmake.contains("enable_testing") || cmake.contains("include(CTest)") {
+        let command = |text: &str| text.split(' ').map(str::to_string).collect();
+        return Some(ProjectCheck {
+            commands: vec![
+                command("cmake -S . -B build"),
+                command("cmake --build build --config Debug"),
+                command("ctest --test-dir build -C Debug --output-on-failure"),
+            ],
+            definition: String::new(),
+        });
     }
     None
 }
@@ -205,7 +274,7 @@ pub fn measure(
             // pytest's code for "no tests were found".
             CheckStatus::Failed(Some(5)) if pytest => return Measured::new(State::NoTests, ""),
             CheckStatus::Failed(_) => {
-                let tail = crate::secrets::redact(&result.tail.join("\n")).0;
+                let tail = crate::secrets::redact(&worth_reading(&output, true)).0;
                 return answer(State::Failed, crate::secrets::strip_controls(&tail));
             }
         }
@@ -228,8 +297,8 @@ pub fn measure(
     }
 }
 
-/// Reads how many tests passed and failed from the output of cargo, pytest, jest, vitest or
-/// node. `None` when the output does not say.
+/// Reads how many tests passed and failed from the output of the usual test programs. `None` when
+/// the output does not say.
 fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
     static SUMMARY: OnceLock<Regex> = OnceLock::new();
     static NUMBER: OnceLock<Regex> = OnceLock::new();
@@ -242,7 +311,40 @@ fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
             .expect("valid pattern")
     });
     let (mut passed, mut failed, mut seen) = (0, 0, false);
-    for line in output.lines().filter(|l| summary.is_match(l)) {
+    let mut rest = String::new();
+    for line in output.lines() {
+        if !other_summary(line).is_some_and(|(p, f)| {
+            (passed, failed, seen) = (passed + p, failed + f, true);
+            true
+        }) {
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    // ctest counts whole programs, and also prints what those say when they fail.
+    static CTEST: OnceLock<Regex> = OnceLock::new();
+    let ctest = CTEST.get_or_init(|| {
+        Regex::new(r"(?m)^\d+% tests passed, (\d+) tests? failed out of (\d+)")
+            .expect("valid pattern")
+    });
+    if let Some(found) = ctest.captures(output) {
+        let n = |i: usize| found[i].parse::<usize>().unwrap_or(0);
+        return (Some(n(2).saturating_sub(n(1))), Some(n(1)));
+    }
+    // Swift says it for every group, and then for all of them.
+    static SWIFT: OnceLock<Regex> = OnceLock::new();
+    let swift = SWIFT.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?",
+        )
+        .expect("valid pattern")
+    });
+    if let Some(found) = swift.captures_iter(output).last() {
+        let n = |i| found.get(i).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+        let (all, skipped, bad): (usize, usize, usize) = (n(1), n(2), n(3));
+        return (Some(all.saturating_sub(skipped + bad)), Some(bad));
+    }
+    for line in rest.lines().filter(|l| summary.is_match(l)) {
         seen = true;
         for found in number.captures_iter(line) {
             let word = found.get(2).or(found.get(3)).map_or("", |m| m.as_str());
@@ -259,6 +361,66 @@ fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
         }
     }
     (seen.then_some(passed), seen.then_some(failed))
+}
+
+/// The tests that passed and failed, from one line of a test program that has its own way to say
+/// it: `p` passed, `f` and `e` failed, `s` and `g` left out, and `t` all of them together.
+fn other_summary(line: &str) -> Option<(usize, usize)> {
+    static WAYS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let ways = WAYS.get_or_init(|| {
+        [
+            // GoogleTest.
+            r"^\[  PASSED  \] (?P<p>\d+) tests?\.",
+            r"^\[  FAILED  \] (?P<f>\d+) tests?, listed below",
+            // Catch2 and doctest.
+            r"^All tests passed \(\d+ assertions? in (?P<p>\d+) test cases?\)",
+            r"^(?:\[doctest\] )?test cases: +\d+ \| +(?P<p>\d+) passed(?: \| +(?P<f>\d+) failed)?",
+            // JUnit with Maven: the line for all classes together has nothing after it.
+            r"^(?:\[\w+\] )?Tests run: (?P<t>\d+), Failures: (?P<f>\d+), Errors: (?P<e>\d+), Skipped: (?P<s>\d+)$",
+            // .NET.
+            r"^(?:Passed|Failed)! +- Failed: +(?P<f>\d+), Passed: +(?P<p>\d+), ",
+            // RSpec, Minitest and test-unit.
+            r"^(?P<t>\d+) examples?, (?P<f>\d+) failures?(?:, (?P<s>\d+) pending)?",
+            r"^(?P<t>\d+) (?:runs|tests), \d+ assertions, (?P<f>\d+) failures, (?P<e>\d+) errors(?:, \d+ pendings, (?P<g>\d+) omissions|, (?P<s>\d+) skips)?",
+            // ExUnit.
+            r"^(?:\d+ doctests?, )?(?P<t>\d+) tests?, (?P<f>\d+) failures?(?:, \d+ excluded)?(?:, (?P<s>\d+) skipped)?$",
+            // PHPUnit.
+            r"^OK \((?P<p>\d+) tests?, \d+ assertions?\)",
+            r"^Tests: (?P<t>\d+), Assertions: \d+(?:, Errors: (?P<e>\d+))?(?:, Failures: (?P<f>\d+))?(?:, [A-Z][\w ]*: \d+)*?(?:, Skipped: (?P<s>\d+))?(?:, [A-Z][\w ]*: \d+)*\.$",
+            // Mocha and Bun.
+            r"^\s+(?P<p>\d+) passing\b",
+            r"^\s+(?P<f>\d+) failing\b",
+            r"^\s*(?P<p>\d+) pass$",
+            r"^\s*(?P<f>\d+) fail$",
+            // Deno.
+            r"^(?:ok|FAILED) \| (?P<p>\d+) passed.*? \| (?P<f>\d+) failed",
+            // Go: one line for each test.
+            r"^--- (?P<go>PASS|FAIL): ",
+            // Dart and Flutter.
+            r"\+(?P<p>\d+)(?: ~\d+)?(?: -(?P<f>\d+))?: (?:All tests passed!|Some tests failed\.)",
+            // Swift Testing.
+            r"Test run with (?P<p>\d+) tests?(?: in \d+ suites?)? passed",
+        ]
+        .iter()
+        .map(|way| Regex::new(way).expect("valid pattern"))
+        .collect()
+    });
+    let found = ways.iter().find_map(|way| way.captures(line.trim_end()))?;
+    if let Some(word) = found.name("go") {
+        let passed = usize::from(word.as_str() == "PASS");
+        return Some((passed, 1 - passed));
+    }
+    let n = |name: &str| -> usize {
+        let text = found.name(name).map_or("0", |m| m.as_str());
+        text.parse().unwrap_or(0)
+    };
+    let failed = n("f") + n("e");
+    // Omitted tests did not fail, and did not run either.
+    let passed = match found.name("t") {
+        Some(_) => n("t").saturating_sub(failed + n("s") + n("g")),
+        None => n("p"),
+    };
+    Some((passed, failed))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +522,12 @@ fn is_test_path(path: &str) -> bool {
             .any(|dir| matches!(dir, "test" | "tests" | "__tests__" | "spec"))
         || stem.starts_with("test_")
         || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        // CartTest.java, but not latest.js.
+        || ["Test", "Tests", "Spec"].iter().any(|end| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            name.split('.').next().is_some_and(|s| s.ends_with(end))
+        })
         || stem == "test"
         || stem == "tests"
         || name.contains(".test.")
@@ -369,7 +537,19 @@ fn is_test_path(path: &str) -> bool {
 fn decides_tests(name: &str) -> bool {
     matches!(
         name,
-        "conftest.py" | "pytest.ini" | ".pytest.ini" | "tox.ini" | "setup.cfg" | CHECKS_FILE
+        "conftest.py"
+            | "pytest.ini"
+            | ".pytest.ini"
+            | "tox.ini"
+            | "setup.cfg"
+            | ".rspec"
+            | "spec_helper.rb"
+            | "rails_helper.rb"
+            | "test_helper.rb"
+            | "test_helper.exs"
+            | "phpunit.xml"
+            | "phpunit.xml.dist"
+            | CHECKS_FILE
     ) || name.starts_with("jest.config.")
         || name.starts_with("vitest.config.")
 }
@@ -427,26 +607,47 @@ struct NewTests {
     count: usize,
 }
 
+/// The tests in a file as they were before the run, if it was there, and as they are now.
+fn tests_in(root: &Path, id: &str, path: &str) -> Option<(Option<String>, String)> {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    // In Rust, tests can be at the end of the code they test.
+    let inline = name.ends_with(".rs") && !is_test_path(path);
+    if (!inline && !is_test_path(path)) || decides_tests(name) {
+        return None;
+    }
+    let tests = |text: String| match inline {
+        true => test_part(name, &text),
+        false => text,
+    };
+    let after = tests(fs::read_to_string(root.join(path)).ok()?);
+    Some((snapshot::stored_text(root, id, path).map(tests), after))
+}
+
+/// Whether the run changed tests that were there before it, and did not only add some.
+pub(crate) fn touches_old_tests(root: &Path, id: &str, path: &str) -> bool {
+    match tests_in(root, id, path) {
+        Some((Some(before), after)) => added_tests(path, &before, &after).is_none(),
+        _ => false,
+    }
+}
+
 /// Looks for new tests. Files that only got more tests are taken out of `changed`.
 fn new_tests(root: &Path, id: &str, changes: &[Change], changed: &mut Vec<String>) -> NewTests {
     let mut new = NewTests::default();
     for change in changes {
         let path = change.path.as_str();
-        let lower = path.to_ascii_lowercase();
-        let name = lower.rsplit('/').next().unwrap_or(&lower);
-        if !is_test_path(path) || decides_tests(name) {
-            continue;
-        }
-        let Ok(after) = fs::read_to_string(root.join(path)) else {
+        let Some((before, after)) = tests_in(root, id, path) else {
             continue;
         };
-        let python = name.ends_with(".py");
-        if change.before.is_none() {
-            new.any = true;
-            new.count += if python { count(&after) } else { 0 };
-        } else if python {
-            let before = snapshot::stored_text(root, id, path);
-            if let Some(more) = before.and_then(|before| added_tests(&before, &after)) {
+        // Rust code that had no tests yet is a new place for them.
+        let first = !is_test_path(path) && before.as_ref().is_some_and(String::is_empty);
+        if change.before.is_none() || first {
+            let found = count(path, &after);
+            new.any |= found > 0;
+            new.count += found;
+        } else if let Some(before) = before {
+            if let Some(more) = added_tests(path, &before, &after) {
                 changed.retain(|p| p != path);
                 new.grown.push(path.to_string());
                 new.any |= more > 0;
@@ -1301,6 +1502,25 @@ mod tests {
             ("Tests:       1 failed, 7 passed, 8 total", (Some(7), Some(1))),
             ("# pass 6\n# fail 2", (Some(6), Some(2))),
             ("all good", (None, None)),
+            ("[==========] 4 tests from 1 test suite ran.\n[  PASSED  ] 3 tests.\n[  FAILED  ] 1 test, listed below:\n[  FAILED  ] Cart.Adds", (Some(3), Some(1))),
+            ("All tests passed (9 assertions in 5 test cases)", (Some(5), Some(0))),
+            ("test cases: 5 | 4 passed | 1 failed", (Some(4), Some(1))),
+            ("[doctest] test cases:  5 |  5 passed | 0 failed | 0 skipped", (Some(5), Some(0))),
+            ("80% tests passed, 1 tests failed out of 5\n[  PASSED  ] 9 tests.", (Some(4), Some(1))),
+            ("[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s -- in A\n[INFO] Tests run: 7, Failures: 1, Errors: 1, Skipped: 1", (Some(4), Some(2))),
+            ("Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 9 ms", (Some(4), Some(1))),
+            ("5 examples, 1 failure, 1 pending", (Some(3), Some(1))),
+            ("5 runs, 9 assertions, 1 failures, 1 errors, 1 skips", (Some(2), Some(2))),
+            ("2 doctests, 5 tests, 1 failure", (Some(4), Some(1))),
+            ("OK (5 tests, 9 assertions)", (Some(5), Some(0))),
+            ("Tests: 5, Assertions: 8, Errors: 1, Failures: 1, Skipped: 1.", (Some(2), Some(2))),
+            ("Tests: 5, Assertions: 8, Failures: 1.", (Some(4), Some(1))),
+            ("  5 passing (3ms)\n  1 failing", (Some(5), Some(1))),
+            (" 5 pass\n 1 fail", (Some(5), Some(1))),
+            ("ok | 5 passed | 0 failed (3ms)", (Some(5), Some(0))),
+            ("--- PASS: TestA (0.00s)\n    --- PASS: TestA/x (0.00s)\n--- FAIL: TestB (0.00s)", (Some(1), Some(1))),
+            ("00:01 +5 -1: Some tests failed.", (Some(5), Some(1))),
+            ("\t Executed 2 tests, with 0 failures (0 unexpected)\n\t Executed 5 tests, with 1 failure (0 unexpected)", (Some(4), Some(1))),
         ] {
             assert_eq!(count_tests(output), expected, "{output}");
         }
@@ -1513,7 +1733,27 @@ mod tests {
             label(&[("Cargo.toml", "")]).unwrap(),
             "cargo test --no-fail-fast"
         );
-        assert_eq!(label(&[("go.mod", "")]).unwrap(), "go test ./...");
+        assert_eq!(label(&[("go.mod", "")]).unwrap(), "go test -v ./...");
+        for (files, expected) in [
+            (vec!["pom.xml"], "mvn -B test"),
+            (vec!["build.gradle.kts"], "gradle test"),
+            (vec!["Shop.sln"], "dotnet test"),
+            (vec!["mix.exs"], "mix test"),
+            (vec!["Package.swift"], "swift test"),
+            (vec!["pubspec.yaml", "test"], "dart test"),
+            (vec!["Gemfile", "spec"], "bundle exec rspec"),
+            (vec!["Gemfile", "Rakefile", "test"], "bundle exec rake test"),
+            (vec!["phpunit.xml"], "php vendor/bin/phpunit"),
+        ] {
+            let files: Vec<(&str, &str)> = files.iter().map(|f| (*f, "")).collect();
+            assert_eq!(label(&files).unwrap(), expected);
+            let command: Vec<String> = expected.split(' ').map(str::to_string).collect();
+            assert!(check_command_with(&command, false).is_ok(), "{expected}");
+        }
+        assert!(label(&[("CMakeLists.txt", "enable_testing()")])
+            .unwrap()
+            .ends_with("--output-on-failure"));
+        assert_eq!(label(&[("CMakeLists.txt", "project(x)")]), None);
         assert!(label(&[("test_a.py", "")])
             .unwrap()
             .ends_with("-m pytest -q"));
@@ -1537,6 +1777,9 @@ mod tests {
             "src/a.test.ts",
             "tests/x.rs",
             "conftest.py",
+            "src/CartTest.java",
+            "Shop/CartTests.cs",
+            "lib/cart_spec.rb",
         ] {
             assert!(is_test_path(yes), "{yes}");
         }
