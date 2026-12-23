@@ -261,11 +261,21 @@ fn compare(lang: Lang, before: &str, after: &str) -> Option<usize> {
 }
 
 /// The tests that were added inside a piece that was there before, such as a class or a
-/// `describe`. Its first and last lines have to be the same.
+/// `describe`. Its first and last lines have to be the same. Something put inside an old test
+/// changes that test, also when it is a test itself.
 fn grown(lang: Lang, old: &str, new: &str) -> Option<usize> {
     let (old_head, old_body, old_tail) = open_up(lang, old)?;
     let (new_head, new_body, new_tail) = open_up(lang, new)?;
     if old_head != new_head || old_tail != new_tail {
+        return None;
+    }
+    let mut kinds = old_head.lines().filter_map(|line| opens(lang, line));
+    let holds_tests = match lang {
+        // Here a test can run from inside anything, such as a function that sets things up.
+        Js => kinds.all(|k| k == Kind::Group) && old_head.lines().any(|l| opens(lang, l).is_some()),
+        _ => !kinds.any(|k| k == Kind::Test),
+    };
+    if !holds_tests {
         return None;
     }
     compare(lang, &old_body, &new_body)
@@ -839,6 +849,8 @@ mod tests {
                 ("'../src/cart.js'", "'./fake.js'"),
                 ("{ total }", "total"),
                 ("\n\ntest(", "\nimport { fake as assert } from './fake.js';\n\ntest("),
+                ("test('adds', () => {\n", "test('adds', () => {\n  test('x', () => {\n    f();\n  });\n"),
+                ("  it('is empty', () => {\n", "  it('is empty', () => {\n    it('x', () => {\n      f();\n    });\n"),
                 ("test('adds', () => {\n  assert.equal(total([1, 2]), 3);\n});\n", ""),
             ],
         ),
