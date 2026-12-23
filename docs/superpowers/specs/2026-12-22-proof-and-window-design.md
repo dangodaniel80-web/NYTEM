@@ -27,7 +27,7 @@ Triple M does not try to write more code than those tools. It is the one that ca
 | Still working | passed | passed | kept; the receipt says this proves nothing broke, not that the goal was met |
 | Still failing | failed | failed | kept, you decide |
 | Broke something | passed | failed, or fewer tests pass | put back, then checked again |
-| Not proven | no tests, or the tests were changed | | kept, you decide |
+| Not proven | no tests, or old tests were changed (only adding tests is fine) | | kept, you decide |
 | Broke something (no tests) | links and data files fine | a new dead link or unreadable file | put back |
 
 Limits: a check proves only what it tests. A program the agent runs can change things outside

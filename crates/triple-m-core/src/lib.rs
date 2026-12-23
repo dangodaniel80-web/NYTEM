@@ -2,6 +2,7 @@
 //! backlog and a runner that enforces a time limit.
 
 pub mod actions;
+mod added_tests;
 pub mod agent;
 pub mod backlog;
 mod basic;
