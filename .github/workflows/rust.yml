@@ -129,4 +129,16 @@ jobs:
           Start-Sleep 8
           $running = Get-Process triple-m -ErrorAction SilentlyContinue
           if (-not $running) { Write-Error 'the icon did not start Triple M'; exit 1 }
+          # Installing again while it is open has to work, and leave the open one alone.
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./pkg/install.ps1 -NoPath -NoIcon
+          if ($LASTEXITCODE -ne 0) { Write-Error 'could not install while Triple M is open'; exit 1 }
+          $bin = Join-Path $env:LOCALAPPDATA 'triple-m\bin'
+          & (Join-Path $bin 'triple-m.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Get-ChildItem $bin -Filter 'triple-m.exe.old-*')) { Write-Error 'the open copy was not moved aside'; exit 1 }
+          if ($running | Where-Object { $_.HasExited }) { Write-Error 'the open Triple M was closed'; exit 1 }
           $running | Stop-Process
+          $running | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./pkg/install.ps1 -NoPath -NoIcon
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Get-ChildItem $bin -Filter 'triple-m.exe.old-*') { Write-Error 'the old copy was not cleaned up'; exit 1 }

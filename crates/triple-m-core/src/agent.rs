@@ -851,6 +851,18 @@ fn stopped_report(steps: &[StepLog]) -> String {
 }
 
 fn fallback_report(steps: &[StepLog], reason: &str) -> String {
+    // After changes, what was done matters. Whole files and outputs would only hide it.
+    if steps.iter().any(|s| is_change_tool(&s.tool)) {
+        let mut text = format!("The model could not write a report ({reason}). What was done:\n");
+        for step in steps.iter().filter(|s| is_change_tool(&s.tool)) {
+            let first = short_reason(&step.observation);
+            text.push_str(&format!(
+                "\n[{}] {} {}: {first}",
+                step.number, step.tool, step.input
+            ));
+        }
+        return text;
+    }
     let mut text =
         format!("The model could not write a report ({reason}). What the tools found:\n");
     if steps.is_empty() {
@@ -1874,6 +1886,37 @@ mod tests {
         assert!(outcome.report.contains("could not write a report"));
         assert!(outcome.report.contains("a.rs  +1 -0"));
         assert!(outcome.note.unwrap().contains("the service is down"));
+    }
+
+    #[test]
+    fn after_changes_a_missing_report_is_replaced_by_a_short_list() {
+        let step = |number, tool: &str, input: &str, observation: &str| StepLog {
+            number,
+            tool: tool.to_string(),
+            input: input.to_string(),
+            reason: String::new(),
+            observation: observation.to_string(),
+            failed: false,
+        };
+        let steps = [
+            step(1, "read_file", "a.js", "a whole file"),
+            step(
+                2,
+                "replace_text",
+                "a.js",
+                "Changed a.js. These lines are now:\n\nx",
+            ),
+            step(
+                3,
+                "run_command",
+                "npm test",
+                "The command failed with exit code 1.\nOutput:\nlong",
+            ),
+        ];
+        let report = fallback_report(&steps, "too slow");
+        assert!(report.contains("[2] replace_text a.js: Changed a.js."));
+        assert!(report.contains("[3] run_command npm test: The command failed with exit code 1."));
+        assert!(!report.contains("whole file") && !report.contains("long"));
     }
 
     #[test]
