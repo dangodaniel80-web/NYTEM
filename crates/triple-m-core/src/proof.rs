@@ -16,6 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{check_command_with, Mutation};
+use crate::added_tests::{added_tests, count};
 use crate::agent::{
     run_agent_with, AgentConfig, AgentEvent, AgentOutcome, Approver, GOAL_LIMIT_BYTES,
     SECOND_TRY_BYTES,
@@ -415,6 +416,47 @@ fn test_part(name: &str, text: &str) -> String {
     }
 }
 
+/// The new tests of a run.
+#[derive(Debug, Clone, Default)]
+struct NewTests {
+    /// Files that were there before, and only got more tests.
+    grown: Vec<String>,
+    /// Whether there is a new test file, or one that grew.
+    any: bool,
+    /// How many tests were found in all of them, as far as they can be read.
+    count: usize,
+}
+
+/// Looks for new tests. Files that only got more tests are taken out of `changed`.
+fn new_tests(root: &Path, id: &str, changes: &[Change], changed: &mut Vec<String>) -> NewTests {
+    let mut new = NewTests::default();
+    for change in changes {
+        let path = change.path.as_str();
+        let lower = path.to_ascii_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        if !is_test_path(path) || decides_tests(name) {
+            continue;
+        }
+        let Ok(after) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let python = name.ends_with(".py");
+        if change.before.is_none() {
+            new.any = true;
+            new.count += if python { count(&after) } else { 0 };
+        } else if python {
+            let before = snapshot::stored_text(root, id, path);
+            if let Some(more) = before.and_then(|before| added_tests(&before, &after)) {
+                changed.retain(|p| p != path);
+                new.grown.push(path.to_string());
+                new.any |= more > 0;
+                new.count += more;
+            }
+        }
+    }
+    new
+}
+
 /// Tests, and settings of tests, that a run changed. A new test is welcome; changing or removing
 /// one that was there is not proof of anything.
 fn changed_tests(
@@ -599,6 +641,7 @@ pub fn run_proven(
         }
     }
     let mut tests_changed = changed_tests(root, &id, &changes, check.as_ref());
+    let new = new_tests(root, &id, &changes, &mut tests_changed);
     if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
         tests_changed.push("the project's test command".to_string());
     }
@@ -608,6 +651,7 @@ pub fn run_proven(
         before.as_ref(),
         after.as_ref(),
         &mut tests_changed,
+        &new,
     );
     // Some projects have tests that fail now and then. Work is only taken back when the check says
     // the same thing twice.
@@ -615,7 +659,7 @@ pub fn run_proven(
     if verdict == Verdict::Broke && check.is_some() && failed_once && !stopped {
         let second = again(cancel);
         let mut found = changed_before_judging;
-        let (kind, said) = judge(true, before.as_ref(), Some(&second), &mut found);
+        let (kind, said) = judge(true, before.as_ref(), Some(&second), &mut found, &new);
         stopped = config.cancelled();
         if !stopped && kind != Verdict::Broke {
             verdict = kind;
@@ -783,8 +827,15 @@ fn judge(
     before: Option<&Measured>,
     after: Option<&Measured>,
     tests_changed: &mut Vec<String>,
+    new: &NewTests,
 ) -> (Verdict, String) {
     use State::{Failed, NoAnswer, NoTests, Passed, TimedOut};
+    let totals = before.and_then(Measured::total);
+    let more = totals.and_then(|was| after?.total()?.checked_sub(was));
+    // Tests were only added, but not that many more ran: an old one may have been switched off.
+    if more.is_none_or(|more| more < new.count) {
+        tests_changed.extend(new.grown.iter().cloned());
+    }
     let (Some(before), Some(after)) = (before, after) else {
         return (Verdict::NotProven, "Not proven.".to_string());
     };
@@ -861,10 +912,26 @@ fn judge(
                     "Not proven. The check passes, but the tests themselves were changed.",
                 );
             }
+            // Said by number, because the AI's own tests are no proof of what you asked for.
+            let added = match more {
+                Some(1) if new.any => "1 new one was added. The AI wrote it, so check it.".to_string(),
+                Some(n) if new.any && n > 1 => {
+                    format!("{n} new ones were added. The AI wrote the new ones, so check them.")
+                }
+                _ => String::new(),
+            };
             match before.state {
-                Failed | TimedOut => said(
+                Failed | TimedOut if added.is_empty() => said(
                     Verdict::ProvenFixed,
                     "Proven fixed. The check failed before and passes now.",
+                ),
+                Failed | TimedOut => (
+                    Verdict::ProvenFixed,
+                    format!("Proven fixed. The check failed before and passes now. Your old tests pass, and {added}"),
+                ),
+                Passed if !added.is_empty() => (
+                    Verdict::StillWorking,
+                    format!("Still working. Your old tests still pass, and {added}"),
                 ),
                 Passed => said(
                     Verdict::StillWorking,
@@ -1247,7 +1314,16 @@ mod tests {
             passed: Some(passed),
             failed: Some(failed),
         };
-        let verdict = |b: Measured, a: Measured| judge(true, Some(&b), Some(&a), &mut Vec::new()).0;
+        let verdict = |b: Measured, a: Measured| {
+            judge(
+                true,
+                Some(&b),
+                Some(&a),
+                &mut Vec::new(),
+                &NewTests::default(),
+            )
+            .0
+        };
         use State::*;
         assert_eq!(
             verdict(m(Failed, 3, 1), m(Passed, 4, 0)),
@@ -1272,6 +1348,7 @@ mod tests {
                 Some(&m(Failed, 9, 4)),
                 Some(&a),
                 &mut changed.to_vec(),
+                &NewTests::default(),
             )
         };
         let (kind, said) = text(m(Failed, 10, 3), &[]);
@@ -1294,6 +1371,78 @@ mod tests {
             verdict(m(NoTests, 0, 0), m(Failed, 0, 1)),
             Verdict::StillFailing
         );
+    }
+
+    /// A project whose check says that every "def test" in `test_a.py` passed, except those under
+    /// a skip mark.
+    fn python_project(tests: &str) -> tempfile::TempDir {
+        const COUNT: &str = "fn main() { let t = std::fs::read_to_string(\"test_a.py\").unwrap(); let n = t.matches(\"def test\").count() - t.matches(\"skipif\").count(); println!(\"{n} passed in 0.01s\"); }";
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("count.rs"), COUNT).unwrap();
+        fs::write(d.path().join("test_a.py"), tests).unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["count.rs", "-o", "count.bin"])
+            .current_dir(d.path())
+            .status();
+        assert!(built.unwrap().success());
+        fs::write(
+            d.path().join(CHECKS_FILE),
+            "[[check]]\nname = \"tests\"\ncommand = [\"./count.bin\"]\n",
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn added_tests_are_welcome_and_changed_ones_are_not_proof() {
+        const OLD: &str = "def test_a():\n    assert one() == 1\n";
+        const NEW: &str = "\n\ndef test_b():\n    pass\n";
+        let d = python_project(OLD);
+        let r = run(&d, &[write("test_a.py", &format!("{OLD}{NEW}"))], true).unwrap();
+        assert_eq!(r.verdict, Verdict::StillWorking, "{}", r.render());
+        assert_eq!(r.summary, "Still working. Your old tests still pass, and 1 new one was added. The AI wrote it, so check it.");
+        assert!(r.tests_changed.is_empty());
+        for changed in [
+            // An old test asks for less, is gone, or no longer runs because of the new one.
+            format!("def test_a():\n    pass\n{NEW}"),
+            NEW.to_string(),
+            format!("{OLD}\n\n@pytest.mark.skipif(True)\ndef test_b():\n    pass\n"),
+        ] {
+            let d = python_project(OLD);
+            let r = run(&d, &[write("test_a.py", &changed)], true).unwrap();
+            assert_eq!(r.verdict, Verdict::NotProven, "{changed}{}", r.render());
+            assert_eq!(r.tests_changed, ["test_a.py"]);
+        }
+    }
+
+    #[test]
+    fn new_tests_are_named_in_the_verdict() {
+        let m = |state, passed, failed| Measured {
+            state,
+            detail: String::new(),
+            passed: Some(passed),
+            failed: Some(failed),
+        };
+        let new = NewTests {
+            grown: vec!["test_a.py".to_string()],
+            any: true,
+            count: 4,
+        };
+        let said = |before, after| {
+            let mut changed = Vec::new();
+            let (kind, text) = judge(true, Some(&before), Some(&after), &mut changed, &new);
+            (kind, text, changed.len())
+        };
+        use State::*;
+        let (kind, text, changed) = said(m(Passed, 14, 0), m(Passed, 18, 0));
+        assert_eq!((kind, changed), (Verdict::StillWorking, 0));
+        assert_eq!(text, "Still working. Your old tests still pass, and 4 new ones were added. The AI wrote the new ones, so check them.");
+        let (kind, text, _) = said(m(Failed, 1, 3), m(Passed, 8, 0));
+        assert_eq!(kind, Verdict::ProvenFixed);
+        assert!(text.contains("4 new ones were added"), "{text}");
+        // Four were added and three more ran, so an old one is missing.
+        let (kind, _, changed) = said(m(Passed, 14, 0), m(Passed, 17, 0));
+        assert_eq!((kind, changed), (Verdict::NotProven, 1));
     }
 
     #[test]
