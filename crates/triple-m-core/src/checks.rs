@@ -106,12 +106,7 @@ pub fn run_check(spec: &CheckSpec, root: &Path, limit: Duration) -> CheckResult 
 
 /// Like `run_check`, but the command is started without any environment variable whose name
 /// looks like a secret (KEY, TOKEN, SECRET, PASSWORD, ...), so a command chosen by a model does
-/// not inherit your API keys.
-pub fn run_check_scrubbed(spec: &CheckSpec, root: &Path, limit: Duration) -> CheckResult {
-    run_inner(spec, root, limit, true, None).0
-}
-
-/// Like `run_check_scrubbed`, but also returns everything that was printed (up to the capture
+/// not inherit your API keys. It also returns everything that was printed (up to the capture
 /// limit), and stops the command when `cancel` is set.
 pub(crate) fn run_check_full(
     spec: &CheckSpec,
@@ -120,6 +115,92 @@ pub(crate) fn run_check_full(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (CheckResult, String) {
     run_inner(spec, root, limit, true, cancel)
+}
+
+/// Whether a line is one where a test program or a compiler starts to say what went wrong.
+fn says_what_failed(line: &str) -> bool {
+    let line = line.trim_start();
+    let starts = [
+        "not ok ",
+        "✖ ",
+        "✗ ",
+        "× ",
+        "● ",
+        "FAIL",
+        "--- FAIL",
+        "[  FAILED  ]",
+        "[ERROR]",
+        "E  ",
+        "error",
+        "Error",
+        "ERROR",
+        "fatal",
+        "Traceback",
+        "Failure",
+        "(fail)",
+        "Failed ",
+    ];
+    starts.iter().any(|s| line.starts_with(s))
+        || [
+            "panicked at",
+            ": error",
+            ": Failure",
+            ": FAILED",
+            "Error: ",
+            "Failure/Error:",
+        ]
+        .iter()
+        .any(|s| line.contains(s))
+}
+
+/// The part of a command's output that is worth reading. That is the end of it and, when the
+/// command failed, also each place that says what failed: test programs print that before their
+/// totals, so in a bigger project it is not in the last lines.
+pub(crate) fn worth_reading(output: &str, failed: bool) -> String {
+    const SHORT: usize = 100;
+    const AFTER: usize = 24;
+    const MOST_LINES: usize = 160;
+    const MOST_CHARS: usize = 300;
+    let lines: Vec<&str> = output.lines().collect();
+    // A short one is not worth cutting.
+    let last = if failed && lines.len() <= SHORT {
+        SHORT
+    } else {
+        TAIL_LINES
+    };
+    let end = lines.len().saturating_sub(last);
+    let mut keep = vec![false; lines.len()];
+    keep[end..].fill(true);
+    if failed {
+        let mut left = MOST_LINES - TAIL_LINES;
+        for at in (0..end).filter(|at| says_what_failed(lines[*at])) {
+            for one in &mut keep[at.saturating_sub(2)..(at + AFTER).min(end)] {
+                if !*one && left > 0 {
+                    *one = true;
+                    left -= 1;
+                }
+            }
+        }
+    }
+    let mut text = String::new();
+    let mut skipped = 0;
+    for (line, keep) in lines.iter().zip(keep) {
+        if !keep {
+            skipped += 1;
+            continue;
+        }
+        if skipped > 0 && failed {
+            text.push_str(&format!("... ({skipped} lines left out)\n"));
+        }
+        skipped = 0;
+        match line.char_indices().nth(MOST_CHARS) {
+            Some((cut, _)) => text.push_str(&format!("{}...", &line[..cut])),
+            None => text.push_str(line),
+        }
+        text.push('\n');
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// True for names such as GROQ_API_KEY, GITHUB_TOKEN or DB_PASSWORD.
@@ -358,6 +439,33 @@ mod tests {
         } else {
             vec!["sh".into(), "-c".into(), "echo hello; sleep 10".into()]
         }
+    }
+
+    #[test]
+    fn a_failure_far_from_the_end_is_kept() {
+        let mut output = String::new();
+        for i in 0..200 {
+            output.push_str(&format!("ok {i} - works\n"));
+            if i == 90 {
+                output.push_str("not ok 91 - sorts\n  error: 'wrong order'\n");
+            }
+        }
+        output.push_str("# fail 1\n");
+        let text = worth_reading(&output, true);
+        assert!(text.contains("not ok 91 - sorts\n  error: 'wrong order'"));
+        assert!(text.starts_with("... (89 lines left out)\nok 89"), "{text}");
+        assert!(text.ends_with("# fail 1"));
+        assert!(text.lines().count() < 70);
+        // Without a failure, the end is enough.
+        assert_eq!(worth_reading(&output, false).lines().count(), TAIL_LINES);
+        // Many failures cannot fill everything, and the end always stays.
+        let many = "not ok 1 - x\n".repeat(5_000) + "# fail 5000";
+        let text = worth_reading(&many, true);
+        assert!(text.lines().count() < 170 && text.ends_with("# fail 5000"));
+        let syntax = format!("# SyntaxError: here\n{}", "at x\n".repeat(60));
+        assert!(worth_reading(&syntax, true).starts_with("# SyntaxError"));
+        assert!(worth_reading(&"é".repeat(5_000), true).len() < 700);
+        assert_eq!(worth_reading("", true), "");
     }
 
     #[test]

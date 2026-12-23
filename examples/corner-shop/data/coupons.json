@@ -1,0 +1,6 @@
+[
+  {"code": "WELCOME10", "kind": "percent", "value": 10, "minimum": 0},
+  {"code": "FIVER", "kind": "amount", "value": 500, "minimum": 3000},
+  {"code": "FREESHIP", "kind": "shipping", "value": 0, "minimum": 1000},
+  {"code": "SUMMER24", "kind": "percent", "value": 25, "minimum": 0, "ends": "2024-08-31"}
+]

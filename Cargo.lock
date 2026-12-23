@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "triple-m-cli"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "triple-m-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "chrono",

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::checks::{run_check_scrubbed, CheckSpec, CheckStatus};
+use crate::checks::{run_check_full, worth_reading, CheckSpec, CheckStatus};
 
 /// The most bytes one `write_file` may write.
 pub const MAX_WRITE_BYTES: usize = 200_000;
@@ -1336,7 +1336,7 @@ pub fn apply(root: &Path, mutation: &Mutation) -> Result<String, String> {
                 name: "agent command".to_string(),
                 command: command.clone(),
             };
-            let result = run_check_scrubbed(&spec, root, COMMAND_TIMEOUT);
+            let (result, output) = run_check_full(&spec, root, COMMAND_TIMEOUT, None);
             let status = match &result.status {
                 CheckStatus::Passed => "finished with exit code 0".to_string(),
                 CheckStatus::Failed(Some(code)) => format!("failed with exit code {code}"),
@@ -1347,9 +1347,10 @@ pub fn apply(root: &Path, mutation: &Mutation) -> Result<String, String> {
                 CheckStatus::NotRunnable(why) => return Err(format!("could not start: {why}")),
             };
             let mut text = format!("The command {status}.");
-            if !result.tail.is_empty() {
-                text.push_str("\nLast output lines:\n");
-                text.push_str(&result.tail.join("\n"));
+            let shown = worth_reading(&output, result.status != CheckStatus::Passed);
+            if !shown.is_empty() {
+                text.push_str("\nOutput:\n");
+                text.push_str(&shown);
             }
             if result.status != CheckStatus::Passed
                 && crate::sandbox::looks_blocked(&result.tail.join("\n"))
