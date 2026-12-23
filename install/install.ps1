@@ -14,8 +14,22 @@ if (-not (Test-Path $exe)) {
 
 $dest = Join-Path $env:LOCALAPPDATA 'triple-m\bin'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-Copy-Item -Force $exe (Join-Path $dest 'triple-m.exe')
-Write-Host "Installed: $dest\triple-m.exe"
+$target = Join-Path $dest 'triple-m.exe'
+# Copies that were still open during an earlier install. One that is open even now stays.
+Get-ChildItem $dest -Filter 'triple-m.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
+$aside = $null
+try {
+    Copy-Item -Force $exe $target
+} catch [System.IO.IOException] {
+    # Windows does not replace a program that is open, but it can be renamed. The open one goes on.
+    $aside = "$target.old-" + [Guid]::NewGuid()
+    Move-Item $target $aside
+    try { Copy-Item $exe $target } catch { Move-Item -Force $aside $target; throw }
+}
+Write-Host "Installed: $target"
+if ($aside) {
+    Write-Host 'Triple M is still open somewhere. That window goes on with the old version: close it and open it again.'
+}
 
 if (-not $NoPath) {
     $current = [Environment]::GetEnvironmentVariable('Path', 'User')
