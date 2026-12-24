@@ -32,6 +32,8 @@ irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/ge
 
 These download the latest release, check that it arrived whole, and install it for your user only. No admin rights are needed. You can read them first: [get.sh](install/get.sh) and [get.ps1](install/get.ps1).
 
+**To update**, run the same line again. On Windows this also works while Triple M is open: close that window and open it again to get the new version.
+
 Then close the terminal, open a new one, and connect the free AI model. You need a free Groq key from https://console.groq.com (no card):
 
 ```bash
@@ -65,6 +67,7 @@ In the chat screen:
 | `/ask`, `/auto`, `/read` | Ask first, do not ask, or only look |
 | `/model` | See the AI models and switch |
 | `/new` | Start a new conversation |
+| `/status` | The mode, the model and the project |
 | `/help` | The full list |
 
 Without the chat screen:
@@ -73,9 +76,15 @@ Without the chat screen:
 triple-m do "fix the failing test"
 triple-m changes
 triple-m undo
+triple-m redo
+triple-m test
 ```
 
 `triple-m --help` lists the rest. Every command is explained in [the guide](docs/GUIDE.md).
+
+## Try it on a practice project
+
+Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Triple M works. [Buggy Shop](examples/buggy-shop) is smaller.
 
 ## Use it in your editor
 

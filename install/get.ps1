@@ -14,7 +14,11 @@
     try {
         $zip = Join-Path $temp $file
         Write-Host "Downloading $file"
-        Invoke-WebRequest -UseBasicParsing "$from/$file" -OutFile $zip
+        try {
+            Invoke-WebRequest -UseBasicParsing "$from/$file" -OutFile $zip
+        } catch {
+            throw "The download did not work, so nothing was installed. Check your internet connection. If a new version just came out, its files are still being made: try again in an hour. ($_)"
+        }
         Invoke-WebRequest -UseBasicParsing "$from/$file.sha256" -OutFile "$zip.sha256"
         $wanted = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].TrimStart('\')
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $wanted) {

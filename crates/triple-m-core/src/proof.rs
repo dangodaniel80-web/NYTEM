@@ -297,9 +297,17 @@ pub fn measure(
     }
 }
 
+/// A number of tests in the output. Nobody has a billion of them, so more is not one.
+fn amount(text: &str) -> usize {
+    text.parse()
+        .ok()
+        .filter(|n| *n < 1_000_000_000)
+        .unwrap_or(0)
+}
+
 /// Reads how many tests passed and failed from the output of the usual test programs. `None` when
 /// the output does not say.
-fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
+pub(crate) fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
     static SUMMARY: OnceLock<Regex> = OnceLock::new();
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     let summary = SUMMARY.get_or_init(|| {
@@ -328,7 +336,7 @@ fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
             .expect("valid pattern")
     });
     if let Some(found) = ctest.captures(output) {
-        let n = |i: usize| found[i].parse::<usize>().unwrap_or(0);
+        let n = |i: usize| amount(&found[i]);
         return (Some(n(2).saturating_sub(n(1))), Some(n(1)));
     }
     // Swift says it for every group, and then for all of them.
@@ -340,7 +348,7 @@ fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
         .expect("valid pattern")
     });
     if let Some(found) = swift.captures_iter(output).last() {
-        let n = |i| found.get(i).map_or(0, |m| m.as_str().parse().unwrap_or(0));
+        let n = |i| found.get(i).map_or(0, |m| amount(m.as_str()));
         let (all, skipped, bad): (usize, usize, usize) = (n(1), n(2), n(3));
         return (Some(all.saturating_sub(skipped + bad)), Some(bad));
     }
@@ -351,8 +359,7 @@ fn count_tests(output: &str) -> (Option<usize>, Option<usize>) {
             let count: usize = found
                 .get(1)
                 .or(found.get(4))
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
+                .map_or(0, |m| amount(m.as_str()));
             if word.starts_with("pass") {
                 passed += count;
             } else {
@@ -410,10 +417,7 @@ fn other_summary(line: &str) -> Option<(usize, usize)> {
         let passed = usize::from(word.as_str() == "PASS");
         return Some((passed, 1 - passed));
     }
-    let n = |name: &str| -> usize {
-        let text = found.name(name).map_or("0", |m| m.as_str());
-        text.parse().unwrap_or(0)
-    };
+    let n = |name: &str| found.name(name).map_or(0, |m| amount(m.as_str()));
     let failed = n("f") + n("e");
     // Omitted tests did not fail, and did not run either.
     let passed = match found.name("t") {

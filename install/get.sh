@@ -21,7 +21,11 @@ main() {
   trap 'rm -rf "$temp"' EXIT
   cd "$temp"
   echo "Downloading $file"
-  curl -fsSL --proto '=https' -o "$file" "$from/$file"
+  if ! curl -fsSL --proto '=https' -o "$file" "$from/$file"; then
+    echo "The download did not work, so nothing was installed. Check your internet connection." >&2
+    echo "If a new version just came out, its files are still being made: try again in an hour." >&2
+    exit 1
+  fi
   curl -fsSL --proto '=https' -o "$file.sha256" "$from/$file.sha256"
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -c "$file.sha256" >/dev/null
