@@ -21,7 +21,7 @@ pub const REQUEST_GAP: Duration = Duration::from_secs(1);
 
 /// The user agent sent to registries. It names the tool and project, and no person.
 pub const USER_AGENT: &str =
-    "nytem/0.1 (dependency check; https://github.com/dangodaniel80-web/triple-m)";
+    "nytem/0.1 (dependency check; https://github.com/dangodaniel80-web/nytem)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ecosystem {

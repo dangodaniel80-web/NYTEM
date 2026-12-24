@@ -1,5 +1,5 @@
 # Installs nytem for the terminal with one line, in PowerShell on Windows:
-#   irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.ps1 | iex
+#   irm https://raw.githubusercontent.com/dangodaniel80-web/nytem/main/install/get.ps1 | iex
 # It downloads the latest release, checks that it arrived whole, and runs the installer inside it.
 # No admin, no icon. Read it first: it is short.
 
@@ -9,7 +9,7 @@
     $ProgressPreference = 'SilentlyContinue'
     $program = 'nytem'
     $file = 'nytem-windows-x64.zip'
-    $from = 'https://github.com/dangodaniel80-web/triple-m/releases/latest/download'
+    $from = 'https://github.com/dangodaniel80-web/nytem/releases/latest/download'
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('nytem-' + [Guid]::NewGuid())
     New-Item -ItemType Directory -Path $temp | Out-Null
     try {
