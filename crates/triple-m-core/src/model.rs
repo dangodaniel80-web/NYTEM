@@ -4,7 +4,6 @@
 //! Services that must be chosen on purpose (paid, trial, or on this computer) are in `services`.
 //! Keys are read from the environment only, and are never printed or logged.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -29,10 +28,6 @@ pub const BACKUP_GROQ_MODEL: &str = "openai/gpt-oss-120b";
 /// together. Code runs near 3 bytes a token, so this keeps one request well inside the limit
 /// and leaves room for the reply.
 pub const GROQ_MAX_INPUT_BYTES: usize = 12_000;
-pub const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
-pub const ANTHROPIC_VERSION: &str = "2026-10-21";
-pub const ANTHROPIC_MODEL: &str = "claude-opus-5-5";
-pub const MAX_OUTPUT_TOKENS: u32 = 16_000;
 /// The most model calls one run may make, as set in the technical design.
 pub const MAX_MODEL_CALLS_PER_RUN: usize = 10;
 
@@ -77,33 +72,6 @@ pub trait ModelClient: Send + Sync {
     fn escalate(&self) -> bool {
         false
     }
-}
-
-pub fn anthropic_body(model: &str, request: &ChatRequest) -> Value {
-    json!({
-        "model": model,
-        "max_tokens": MAX_OUTPUT_TOKENS,
-        "system": request.system,
-        "messages": [{"role": "user", "content": request.user}]
-    })
-}
-
-/// The reply text from an Anthropic response: the text blocks in `content`, in order.
-pub fn parse_anthropic_reply(body: &str) -> Result<String, String> {
-    let value: Value = serde_json::from_str(body).map_err(|e| format!("reply is not JSON: {e}"))?;
-    let blocks = value
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "reply has no content list".to_string())?;
-    let text: Vec<&str> = blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect();
-    if text.is_empty() {
-        return Err("reply has no text block".to_string());
-    }
-    Ok(text.join("\n"))
 }
 
 /// The JSON body for an OpenAI-style chat completions request (no streaming).
@@ -579,18 +547,6 @@ pub fn gemini_error_message(status: u16, body: &str) -> String {
     format!("{lead}{tag} (HTTP {status}: {})", json_error_excerpt(body))
 }
 
-/// Anthropic's Messages API. The key is sent only in the `x-api-key` header.
-pub struct AnthropicClient {
-    api_key: String,
-    pub model: String,
-}
-
-impl AnthropicClient {
-    pub fn new(api_key: String, model: String) -> Self {
-        Self { api_key, model }
-    }
-}
-
 /// The HTTP agent for model calls. Uses the same TLS roots as the dependency check, so a
 /// TLS-inspecting proxy works when `SSL_CERT_FILE` is set.
 fn agent(_url: &str) -> Result<ureq::Agent, CoreError> {
@@ -868,31 +824,6 @@ impl ModelClient for FallbackClient {
     }
 }
 
-impl ModelClient for AnthropicClient {
-    fn provider(&self) -> &str {
-        "anthropic"
-    }
-
-    fn complete(&self, request: &ChatRequest) -> Result<String, CoreError> {
-        let body = anthropic_body(&self.model, request);
-        let headers = [
-            ("x-api-key", self.api_key.as_str()),
-            ("anthropic-version", ANTHROPIC_VERSION),
-        ];
-        let (status, text) = post("anthropic", ANTHROPIC_URL, &headers, &body)?;
-        if status != 200 {
-            return Err(CoreError::Model {
-                provider: "anthropic".into(),
-                message: format!("HTTP {status}: {}", short(&text)),
-            });
-        }
-        parse_anthropic_reply(&text).map_err(|message| CoreError::Model {
-            provider: "anthropic".into(),
-            message,
-        })
-    }
-}
-
 fn make_groq(get: &dyn Fn(&str) -> Option<String>, model: &str) -> Result<GroqClient, CoreError> {
     let key = get("GROQ_API_KEY").ok_or_else(|| {
         CoreError::Setting(
@@ -1038,14 +969,15 @@ pub fn client_from_settings(
     }
 }
 
-/// Reads settings from a map. Used in tests; the CLI reads the real environment.
-pub fn settings_from(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
-    move |key: &str| map.get(key).map(|v| v.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    /// Reads settings from a map. The CLI reads the real environment.
+    fn settings_from(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
+        move |key: &str| map.get(key).map(|v| v.to_string())
+    }
 
     fn request() -> ChatRequest {
         ChatRequest {
@@ -1073,22 +1005,6 @@ mod tests {
         assert!(!stop_asked());
         let quick = in_time(Duration::from_secs(60), || Ok("plan".to_string()));
         assert_eq!(quick.unwrap(), "plan");
-    }
-
-    #[test]
-    fn anthropic_body_sets_the_output_limit_and_one_user_turn() {
-        let body = anthropic_body(ANTHROPIC_MODEL, &request());
-        assert_eq!(body["model"], "claude-opus-5-5");
-        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
-        assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["system"], "Review the change.");
-    }
-
-    #[test]
-    fn anthropic_reply_joins_text_blocks_and_skips_others() {
-        let reply = r#"{"content":[{"type":"text","text":"First."},{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Second."}],"stop_reason":"end_turn"}"#;
-        assert_eq!(parse_anthropic_reply(reply).unwrap(), "First.\nSecond.");
-        assert!(parse_anthropic_reply(r#"{"content":[]}"#).is_err());
     }
 
     #[test]

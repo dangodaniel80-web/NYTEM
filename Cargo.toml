@@ -10,3 +10,10 @@ version = "0.3.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/dangodaniel80-web/triple-m"
+
+# The download. It waits for the AI most of the time, so small matters more than fast.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

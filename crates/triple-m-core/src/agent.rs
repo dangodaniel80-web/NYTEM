@@ -595,11 +595,7 @@ fn still_shown(
 /// The user message for one request: the goal, the history, and the closing line. The newest
 /// result is kept whole where it can be; older results are dropped first, then older steps, so the
 /// request never goes over `budget`.
-pub fn build_user(goal: &str, steps: &[StepLog], budget: usize, closing: &str) -> String {
-    build_user_with(goal, "", steps, budget, closing)
-}
-
-/// Like `build_user`, with earlier conversation placed before the goal.
+/// Earlier conversation, if any, is placed before the goal.
 pub fn build_user_with(
     goal: &str,
     context: &str,

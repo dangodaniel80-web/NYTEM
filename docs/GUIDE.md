@@ -6,14 +6,14 @@ The details of every command. To get started, read the [README](../README.md). `
 
 Run `triple-m` with no command (or `triple-m chat --root path/to/project`) to open a coloured, interactive screen. Type a goal in plain words and watch the agent work, step by step. The agent is the same one as the `do` command, with the same limits and the same snapshot before the first change.
 
-- You can just talk to it. Greetings, questions and chat get a direct answer in a few words, and it remembers the last few messages. When you ask for a job, it does the work with its tools. It shows no model brand on screen; `/model` tells you which provider is answering and that your code goes there.
+- You can just talk to it. Greetings, questions and chat get a direct answer in a few words, and it remembers the last few messages. When you ask for a job, it does the work with its tools. `/model` tells you which provider is answering and that your code goes there. The screen says when another model makes the plan or takes over.
 - It starts in **autonomous** mode: it changes things without asking, and takes a snapshot first. `/ask` makes it show each change and wait for one key: `y` yes, `n` no, `a` yes to all from now on. `/read` makes it look only. `/auto` goes back to autonomous. Set `TRIPLE_M_MODE=ask` (or `read`) in `.env` to start in another mode.
 - **Jobs:** `/fix` finds what is broken, fixes it and proves it (`/fix src/` looks only there). `/check` does the same but only reports. `/test` runs your project's tests without the AI. `/review` reviews your own uncommitted change.
 - **Undo:** `/changes` shows what the last job changed, line by line. `/undo` puts those files back and `/redo` brings the agent's version back. This still works after you close triple-m. `/snapshots` and `/restore ID` go back to an older copy of the whole project.
 - **Other:** `/model` lets you pick a service and then one of its models with the arrow keys, `/new` forgets the conversation, `/status`, `/steps N`, `/help`, `/quit`. Ctrl+C stops a job, also while the model is thinking.
 - The older names `/charge`, `/look` and `/fallback` still work.
 - `/color coral|cyan|blue|violet|green|amber` changes the accent colour. Set `TRIPLE_M_COLOR` in `.env` to keep one. Set `NO_COLOR=1` for no colour.
-- Each goal is a separate run: it does not remember the previous goal.
+- Each job is a separate run. It gets the last few messages, not what the job before it read.
 - Without a keyboard (for example when piped), changes are refused unless the mode is autonomous.
 
 ## Run the agent
@@ -26,6 +26,8 @@ triple-m do "check whether the new dependency is real"
 ```
 
 Read-only, it can use these tools, and only these: `search`, `list_files`, `read_file`, `changed_files`, `read_diff`, `read_rules`, `rules_check`, `dependency_check`, and three that hand a job to another model call: `review_change`, `explain_change` and `check_written_rules` (the same jobs as the `review`, `explain` and `rules-review` commands, each one model call that sends the change to the model, credentials removed). The model chooses which, in what order, and when to stop. It prints each step as it happens.
+
+After a job, these work without the AI: `triple-m changes` shows what it changed, `triple-m undo` puts that back, `triple-m redo` brings it again, and `triple-m test` runs your project's tests.
 
 **By default it is autonomous:** it edits, deletes, runs commands and installs without asking. To change that:
 
@@ -86,7 +88,7 @@ The [README](../README.md#models) lists the models. These settings go in your ow
   - DeepSeek keeps data in China and may train on it unless you opt out. Do not use it with code that may not leave your company.
   - V4.1 Flash 1017, R1 and V3 are no longer offered by DeepSeek itself.
 - **A daily limit for the paid models.** Triple M counts the tokens that Qwen and DeepSeek use together and stops at 1,000,000 a day. Change it with `TRIPLE_M_DAILY_TOKENS` in your own settings file; `0` stops all use. `/status` shows today's count. A token is about four letters. This is a count of tokens, not of money, and a request that failed halfway may be billed without being counted, so set a limit at the provider too. The day changes at midnight UTC.
-- **NVIDIA uses two models.** A quick one, `nvidia/nemotron-3.5-lightning-30b-a3b`, looks around, searches and edits. Just before the first edit a big one, `nvidia/nemotron-3-ultra-550b-a55b`, reads what was found and writes the plan. The big one also does the reviews, and takes over if the quick one gives two unusable replies in a row. A job that edits nothing needs no plan.
+- **NVIDIA uses two models.** A quick one, `nvidia/nemotron-3.5-lightning-30b-a3b`, looks around, searches and edits. Just before the first edit a big one, `nvidia/nemotron-3-ultra-550b-a55b`, reads what was found and writes the plan. The big one also does the reviews, and takes over if the quick one gives two unusable replies in a row. A job that edits nothing needs no plan. When the big one gives no plan within 75 seconds, the work goes on without it.
   - Pick another model from the list with `/model` or `triple-m model nvidia`. It is asked a small question first, and is not saved when it gives no answer within a minute. On 22 December 2026 Step 5, Kimi K3.1, MiniMax M3.1 and GLM 5.3 gave none.
   - By hand, another planner: `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. Another quick model: `NVIDIA_FAST_MODEL`. One model for everything: `NVIDIA_FAST_MODEL=off`.
   - It is a free trial for testing, with a limit of about 40 requests a minute. NVIDIA records what is sent, so do not use it with private code.
