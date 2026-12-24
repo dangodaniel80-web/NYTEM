@@ -34,7 +34,7 @@ and wait for the owner to merge before the other tool builds on it.
 ## Rules for both
 1. Pull the newest `main` before each task.
 2. One small change per pull request. Run the checks first: `cargo fmt --all --check`,
-   `cargo clippy --all-targets -- -D warnings`, `cargo test`, `python3 tools/smoke.py target/debug/triple-m`.
+   `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`, `python3 tools/smoke.py target/debug/triple-m`.
 3. Wait for CI on Windows, macOS and Linux. The owner merges. Never merge for them and never
    force-push `main`.
 4. Do not edit the other tool's files. If you need a change there, describe it in your pull

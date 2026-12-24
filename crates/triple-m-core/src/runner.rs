@@ -3,9 +3,6 @@ use std::time::Duration;
 use crate::capability::Capability;
 use crate::error::CoreError;
 
-/// The longest one capability may run, as set in the technical design.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Runs one capability and stops it if it takes longer than `limit`.
 pub async fn run_with_timeout(
     capability: &dyn Capability,
@@ -39,7 +36,7 @@ mod tests {
     #[tokio::test]
     async fn returns_the_output_of_a_finished_capability() {
         let fake = Fake::new("echo", Behaviour::Echo);
-        let output = run_with_timeout(&fake, "hello", DEFAULT_TIMEOUT)
+        let output = run_with_timeout(&fake, "hello", Duration::from_secs(60))
             .await
             .unwrap();
         assert_eq!(output, "hello");
@@ -57,7 +54,7 @@ mod tests {
     #[tokio::test]
     async fn reports_a_capability_failure_with_its_id() {
         let fake = Fake::new("broken", Behaviour::Fail);
-        let err = run_with_timeout(&fake, "", DEFAULT_TIMEOUT)
+        let err = run_with_timeout(&fake, "", Duration::from_secs(60))
             .await
             .unwrap_err();
         match err {

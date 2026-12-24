@@ -200,7 +200,8 @@ fn display(root: &Path, full: &Path) -> String {
 }
 
 /// `list_files`: the files and folders below `input`, three levels deep.
-pub fn list_files(root: &Path, input: &str) -> Result<String, String> {
+#[cfg(test)]
+fn list_files(root: &Path, input: &str) -> Result<String, String> {
     list_files_up_to(root, input, MAX_LIST_ENTRIES)
 }
 
@@ -284,7 +285,8 @@ fn shown_entries(root: &Path, dir: &Path) -> Vec<String> {
 }
 
 /// `search`: every line that holds `text`, whatever the case, below `within`.
-pub fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
+#[cfg(test)]
+fn search(root: &Path, text: &str, within: &str) -> Result<String, String> {
     search_up_to(root, text, within, MAX_SEARCH_RESULTS)
 }
 
@@ -410,7 +412,8 @@ fn collect_searchable(path: &Path, files: &mut Vec<PathBuf>) -> bool {
 }
 
 /// `read_file`: up to `READ_CHUNK_BYTES` of a text file, from line `start` (default 1).
-pub fn read_file(root: &Path, input: &str, start: usize) -> Result<String, String> {
+#[cfg(test)]
+fn read_file(root: &Path, input: &str, start: usize) -> Result<String, String> {
     read_file_up_to(root, input, start, READ_CHUNK_BYTES)
 }
 
@@ -680,16 +683,6 @@ impl Mutation {
                 format!("DELETE {path} (a file, or a folder and all inside it)")
             }
             Mutation::Run { command } => format!("RUN this command: {}", command.join(" ")),
-        }
-    }
-
-    /// A one-line label for logs.
-    pub fn short(&self) -> String {
-        match self {
-            Mutation::Write { path, .. } => format!("write {path}"),
-            Mutation::Replace { path, .. } => format!("change {path}"),
-            Mutation::Delete { path } => format!("delete {path}"),
-            Mutation::Run { command } => format!("run {}", command.join(" ")),
         }
     }
 }

@@ -1,7 +1,9 @@
 name: check
 
+# Once for each change: a branch is checked through its pull request.
 on:
   push:
+    branches: [main]
   pull_request:
 
 # Read-only token: this workflow can't change the repo.
