@@ -1,4 +1,4 @@
-# Proven, or put back: what makes Triple M different, and the browser window
+# Proven, or put back: what makes Hoot different, and the browser window
 
 Status: direction asked for by the owner on 2026-12-22 (a window for people who do not use a
 terminal, and an agent unlike the usual coding tools). The details below are proposals to review.
@@ -7,18 +7,18 @@ terminal, and an agent unlike the usual coding tools). The details below are pro
 The usual coding agent edits your files and then tells you it worked. You trust it, or you check.
 That is no use to somebody who cannot read the code.
 
-Triple M does not try to write more code than those tools. It is the one that can be believed:
+Hoot does not try to write more code than those tools. It is the one that can be believed:
 
-1. **The program measures, not the AI.** Before the agent's first change, triple-m runs the
+1. **The program measures, not the AI.** Before the agent's first change, hoot runs the
    project's own check (its tests). After the last change it runs the same check again.
 2. **You get a receipt.** What was run, before and after, which files changed. It is written by
-   triple-m from what it measured. The AI's own words are kept apart from it.
+   hoot from what it measured. The AI's own words are kept apart from it.
 3. **Broken work does not stay.** If the check passed before and fails after, your files are put
    back. The agent's version is kept as a snapshot, in case you want it.
 4. **No marking its own homework.** If the agent changed the tests or how they are run, the
    receipt says so and does not call the work proven.
 5. **It says when it does not know.** A project with no check gets "not proven", never "done".
-6. **Only the run's own changes are put back.** triple-m records what the agent wrote and when its
+6. **Only the run's own changes are put back.** hoot records what the agent wrote and when its
    commands ran. A file changed by anybody else is left alone and named.
 
 | Verdict | Before | After | What happens |
@@ -34,7 +34,7 @@ Limits: a check proves only what it tests. A program the agent runs can change t
 the project, and putting files back does not undo that.
 
 ## The window
-`triple-m window` starts a small server on this computer and opens the browser. It uses the same
+`hoot window` starts a small server on this computer and opens the browser. It uses the same
 core as the terminal, so it has the same guards. It starts in "ask me first" mode, because its
 users are less likely to spot a bad change by reading it.
 

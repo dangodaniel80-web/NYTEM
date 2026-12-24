@@ -1,9 +1,9 @@
 # Workspace: one repository, two crates.
-# - triple-m-core: the library with the capability registry and agent logic.
-# - triple-m-cli: the command-line program that users run.
+# - hoot-core: the library with the capability registry and agent logic.
+# - hoot-cli: the command-line program that users run.
 [workspace]
 resolver = "2"
-members = ["crates/triple-m-core", "crates/triple-m-cli"]
+members = ["crates/hoot-core", "crates/hoot-cli"]
 
 [workspace.package]
 version = "0.3.6"

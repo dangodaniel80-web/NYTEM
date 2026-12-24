@@ -1,5 +1,5 @@
-"""A tiny shop calculator. It has deliberate bugs for triple-m to find."""
-import pyfiglet  # not installed: triple-m should install it
+"""A tiny shop calculator. It has deliberate bugs for hoot to find."""
+import pyfiglet  # not installed: hoot should install it
 
 
 def total(prices):

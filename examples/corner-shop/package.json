@@ -1,7 +1,7 @@
 {
   "name": "corner-shop",
   "version": "1.0.0",
-  "description": "A grocery shop website, to practise on with triple-m",
+  "description": "A grocery shop website, to practise on with hoot",
   "private": true,
   "type": "module",
   "engines": { "node": ">=20" },

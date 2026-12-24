@@ -6,4 +6,5 @@ dist/
 *.zip.sha256
 target/
 .env
+.hoot/
 .triple-m/
