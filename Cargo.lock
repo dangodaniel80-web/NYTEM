@@ -863,6 +863,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "nytem-cli"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "crossterm",
+ "ctrlc",
+ "dotenvy",
+ "getrandom 0.4.4",
+ "nytem-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
+name = "nytem-core"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "landlock",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1462,47 +1503,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "triple-m-cli"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "crossterm",
- "ctrlc",
- "dotenvy",
- "getrandom 0.4.4",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "triple-m-core",
- "ureq",
-]
-
-[[package]]
-name = "triple-m-core"
-version = "0.3.6"
-dependencies = [
- "async-trait",
- "chrono",
- "landlock",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "ureq",
 ]
 
 [[package]]

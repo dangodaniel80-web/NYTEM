@@ -1,4 +1,4 @@
-# Corner Shop: a bigger practice project for triple-m
+# Corner Shop: a bigger practice project for nytem
 
 A grocery website in JavaScript: products, search, a cart, coupons, orders, stock, reviews and sales reports. It has three bugs on purpose. Two of them can be seen on the page.
 
@@ -14,10 +14,10 @@ Open this folder in VS Code, then open two terminals there.
 npm start
 ```
 
-**Terminal 2, triple-m:**
+**Terminal 2, nytem:**
 
 ```bash
-triple-m
+nytem
 ```
 
 Carts and orders are kept in memory only, so they are gone when the server starts again.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the built triple-m binary in a fresh temporary folder and checks real behaviour.
+"""Runs the built nytem binary in a fresh temporary folder and checks real behaviour.
 Needs no network and no model. Usage: smoke.py PATH_TO_BINARY"""
 import http.server, json, os, re, subprocess, sys, tempfile, threading, urllib.error, urllib.request
 
@@ -9,7 +9,7 @@ failures = []
 
 def run(args, cwd, env_extra=None):
     env = dict(os.environ, NO_COLOR="1", RUST_BACKTRACE="0")
-    for k in ("TRIPLE_M_LOCAL_ONLY", "TRIPLE_M_PROVIDER", "GROQ_API_KEY", "GEMINI_API_KEY"):
+    for k in ("NYTEM_LOCAL_ONLY", "NYTEM_PROVIDER", "GROQ_API_KEY", "GEMINI_API_KEY"):
         env.pop(k, None)
     env.update(env_extra or {})
     p = subprocess.run([BIN] + args, cwd=cwd, capture_output=True, text=True, env=env, timeout=120, stdin=subprocess.DEVNULL)
@@ -33,14 +33,14 @@ open(os.path.join(root, "rules.toml"), "w").write(
 code, out = run(["list"], root)
 check("list works", code == 0, out)
 
-open(os.path.join(root, "manifest.json"), "w").write("mine\n")  # same name as triple-m's own record
+open(os.path.join(root, "manifest.json"), "w").write("mine\n")  # same name as nytem's own record
 code, out = run(["snapshot", "--root", root], root)
 check("snapshot is created", code == 0, out)
-snaps = os.path.join(root, ".triple-m", "snapshots")
+snaps = os.path.join(root, ".nytem", "snapshots")
 ids = sorted(os.listdir(snaps)) if os.path.isdir(snaps) else []
 check("snapshot is stored", len(ids) == 1, out)
 
-check("snapshots stay out of git", os.path.isfile(os.path.join(root, ".triple-m", ".gitignore")), out)
+check("snapshots stay out of git", os.path.isfile(os.path.join(root, ".nytem", ".gitignore")), out)
 
 open(os.path.join(root, "src", "a.txt"), "w").write("changed\n")
 open(os.path.join(root, "manifest.json"), "w").write("changed\n")
@@ -57,7 +57,7 @@ open(os.path.join(root, "Cargo.toml"), "w").write('[package]\nname="x"\nversion=
 code, out = run(["--local-only", "check-deps", os.path.join(root, "Cargo.toml")], root)
 check("local-only refuses registry lookups", code != 0 and "ocal-only" in out, out)
 
-code, out = run(["review", "--root", root], root, {"TRIPLE_M_LOCAL_ONLY": "1", "TRIPLE_M_PROVIDER": "groq", "GROQ_API_KEY": "x"})
+code, out = run(["review", "--root", root], root, {"NYTEM_LOCAL_ONLY": "1", "NYTEM_PROVIDER": "groq", "GROQ_API_KEY": "x"})
 check("local-only refuses a cloud model", code != 0 and "ocal-only" in out, out)
 
 code, out = run(["agent", "--root", os.path.join(root, "nope-missing"), "--goal", "hi"], root)
@@ -65,7 +65,7 @@ check("a missing folder gives a clear error", code != 0 and "nope-missing" in ou
 
 home = tempfile.mkdtemp(prefix="tm home ")
 code, out = run(["doctor"], root, {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""})
-check("doctor without a key says how to fix it", code != 0 and "triple-m setup" in out, out)
+check("doctor without a key says how to fix it", code != 0 and "nytem setup" in out, out)
 
 own = {"HOME": home, "APPDATA": home, "XDG_CONFIG_HOME": ""}
 for command in ("changes", "undo", "redo"):
@@ -121,7 +121,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-local = dict(own, TRIPLE_M_PROVIDER="local", TRIPLE_M_LOCAL_PORT=str(server.server_port))
+local = dict(own, NYTEM_PROVIDER="local", NYTEM_LOCAL_PORT=str(server.server_port))
 code, out = run(["do", "fix add", "--root", work], work, local)
 fixed = "a + b" in open(calc).read()
 check("a job is done and proven", code == 0 and fixed and "Proven fixed" in out, out)
@@ -131,14 +131,14 @@ for command, wanted in (("undo", "a - b"), ("redo", "a + b"), ("undo", "a - b"))
     check(f"{command} moves the files", code == 0 and wanted in open(calc).read(), out)
 code, out = run(["changes", "--root", work], work, own)
 check("changes shows the lines", code == 0 and "- " in out and "a + b" in out, out)
-check("nothing about the job is kept in the project", sorted(os.listdir(os.path.join(work, ".triple-m"))) == [".gitignore", "snapshots"], "")
+check("nothing about the job is kept in the project", sorted(os.listdir(os.path.join(work, ".nytem"))) == [".gitignore", "snapshots"], "")
 server.shutdown()
 
 hostile = tempfile.mkdtemp(prefix="tm env ")
-open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nTRIPLE_M_LOCAL_ONLY=1\n")
+open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nNYTEM_LOCAL_ONLY=1\n")
 open(os.path.join(hostile, "requirements.txt"), "w").write("requests\n")
 code, out = run(["check-deps", "requirements.txt"], hostile)
-check("a project .env can set triple-m's settings", code != 0 and "ocal-only" in out, out)
+check("a project .env can set nytem's settings", code != 0 and "ocal-only" in out, out)
 open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\n")
 open(os.path.join(hostile, "requirements.txt"), "w").write("\n")
 code, out = run(["check-deps", "requirements.txt"], hostile)
@@ -157,7 +157,7 @@ try:
         link = re.search(r"(http://127\.0\.0\.1:\d+)/#\w+", line)
     web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     page = web.open(link.group(1) + "/", timeout=10).read().decode() if link else ""
-    check("window serves its page on this computer", "Triple M" in page, seen)
+    check("window serves its page on this computer", "Nytem" in page, seen)
     try:
         status = web.open(link.group(1) + "/api/state", timeout=10).status if link else 0
     except urllib.error.HTTPError as error:

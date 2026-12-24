@@ -1,12 +1,12 @@
-# Triple M
+# Nytem
 
-Triple M (`triple-m`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
+Nytem (`nytem`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
 
 ## What makes it different: proven, or put back
 
-Most AI coding tools change your files and then tell you it worked. triple-m does not ask you to take the AI's word for it.
+Most AI coding tools change your files and then tell you it worked. Nytem does not ask you to take the AI's word for it.
 
-- **The program measures, not the AI.** Before the agent's first change, triple-m runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
+- **The program measures, not the AI.** Before the agent's first change, Nytem runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
 - **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
 - **Broken work does not stay.** If the check passed before and fails after, the agent gets one more try. If it still fails, or fewer tests pass than before, your files are put back and checked again. The agent's version is kept as a snapshot.
 - **Your own edits are safe.** Files you change while it works, or after it, are left alone and named.
@@ -32,25 +32,27 @@ irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/ge
 
 These download the latest release, check that it arrived whole, and install it for your user only. No admin rights are needed. You can read them first: [get.sh](install/get.sh) and [get.ps1](install/get.ps1).
 
-**To update**, run the same line again. On Windows this also works while Triple M is open: close that window and open it again to get the new version.
+**If you had Triple M:** that is the old name of Nytem. Run the line above. Your key, your settings and the saved copies of your projects keep working, and so does the command `triple-m`.
+
+**To update**, run the same line again. On Windows this also works while Nytem is open: close that window and open it again to get the new version.
 
 Then close the terminal, open a new one, and connect the free AI model. You need a free Groq key from https://console.groq.com (no card):
 
 ```bash
-triple-m setup
+nytem setup
 ```
 
-**What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\triple-m\config.env` on Windows, `~/.config/triple-m/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
+**What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\nytem\config.env` on Windows, `~/.config/nytem/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
 
 **Then, in any project folder:**
 
 ```bash
-triple-m
+nytem
 ```
 
 That opens the chat screen. Type `hello`, or tell it what to fix. It changes files without asking and takes a snapshot first. Type `/ask` if you want to be asked before each change.
 
-If something does not work, `triple-m doctor` says what is missing. You do **not** need Rust, Python or Node to run triple-m, but your own projects may need their tools.
+If something does not work, `nytem doctor` says what is missing. You do **not** need Rust, Python or Node to run Nytem, but your own projects may need their tools.
 
 ## Commands
 
@@ -73,38 +75,38 @@ In the chat screen:
 Without the chat screen:
 
 ```bash
-triple-m do "fix the failing test"
-triple-m changes
-triple-m undo
-triple-m redo
-triple-m test
+nytem do "fix the failing test"
+nytem changes
+nytem undo
+nytem redo
+nytem test
 ```
 
-`triple-m --help` lists the rest. Every command is explained in [the guide](docs/GUIDE.md).
+`nytem --help` lists the rest. Every command is explained in [the guide](docs/GUIDE.md).
 
 ## Try it on a practice project
 
-Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Triple M works. [Buggy Shop](examples/buggy-shop) is smaller.
+Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Nytem works. [Buggy Shop](examples/buggy-shop) is smaller.
 
 ## Use it in your editor
 
-**In the terminal panel.** Open your project, open the terminal inside the editor, and type `triple-m`:
+**In the terminal panel.** Open your project, open the terminal inside the editor, and type `nytem`:
 
 - VS Code and Cursor: **Terminal → New Terminal**
 - JetBrains (IntelliJ, PyCharm, WebStorm): **View → Tool Windows → Terminal**
 
 If it says the command is not found, close the editor completely and open it again, so it sees the new program.
 
-**From the editor's own AI (optional).** The AI chat in your editor can use triple-m's checks and reviews. These tools only look: they do not change your project's files. Run `triple-m setup` first, then add one file to your project.
+**From the editor's own AI (optional).** The AI chat in your editor can use Nytem's checks and reviews. These tools only look: they do not change your project's files. Run `nytem setup` first, then add one file to your project.
 
 VS Code, in `.vscode/mcp.json`:
 
 ```json
 {
   "servers": {
-    "triple-m": {
+    "nytem": {
       "type": "stdio",
-      "command": "triple-m",
+      "command": "nytem",
       "args": ["mcp", "--root", "${workspaceFolder}"]
     }
   }
@@ -116,19 +118,19 @@ Cursor, in `.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "triple-m": {
-      "command": "triple-m",
+    "nytem": {
+      "command": "nytem",
       "args": ["mcp", "--root", "${workspaceFolder}"]
     }
   }
 }
 ```
 
-No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#use-triple-m-from-claude-code-and-other-ai-tools-mcp).
+No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#use-nytem-from-claude-code-and-other-ai-tools-mcp).
 
 ## Models
 
-triple-m starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `triple-m model`, and pick a service and a model with the arrow keys.
+Nytem starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `nytem model`, and pick a service and a model with the arrow keys.
 
 | Name | Model | Cost | Where your code goes |
 |---|---|---|---|
@@ -148,24 +150,24 @@ triple-m starts with a free cloud model, and nothing costs money unless you turn
 This is optional and free:
 
 ```bash
-triple-m window
+nytem window
 ```
 
 This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo, also after a restart. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
 
 ## Install by hand
 
-1. Get the file for your system from the **Releases** page: `triple-m-windows-x64.zip`, `triple-m-macos-arm64.tar.gz` or `triple-m-linux-x64.tar.gz`.
-2. Unpack it. On Windows, double-click `install.cmd`. On a Mac or Linux, run `sh triple-m/install.sh`.
+1. Get the file for your system from the **Releases** page: `nytem-windows-x64.zip`, `nytem-macos-arm64.tar.gz` or `nytem-linux-x64.tar.gz`.
+2. Unpack it. On Windows, double-click `install.cmd`. On a Mac or Linux, run `sh nytem/install.sh`.
 
-This way also adds an icon that opens the browser window. Leave it out with `TRIPLE_M_NO_ICON=1`, or `-NoIcon` on Windows.
+This way also adds an icon that opens the browser window. Leave it out with `NYTEM_NO_ICON=1`, or `-NoIcon` on Windows.
 
 ### Check your download
 
 Downloads from v0.3.0 on carry a free proof from GitHub that they were built from this project and not changed since. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and use the name of your file:
 
 ```bash
-gh attestation verify triple-m-windows-x64.zip --repo dangodaniel80-web/triple-m
+gh attestation verify nytem-windows-x64.zip --repo dangodaniel80-web/triple-m
 ```
 
 If this fails, do not run the file. Each download also has a `.sha256` file next to it. The proof does not remove the warnings below.
@@ -177,10 +179,10 @@ If this fails, do not run the file. Each download also has a `.sha256` file next
 You need Rust (stable). Install it from https://rustup.rs.
 
 ```bash
-cargo build --release -p triple-m-cli
+cargo build --release -p nytem-cli
 ```
 
-The program is `target/release/triple-m` (`triple-m.exe` on Windows). Tests: `cargo test --workspace`.
+The program is `target/release/nytem` (`nytem.exe` on Windows). Tests: `cargo test --workspace`.
 
 ## Safety
 
@@ -188,4 +190,4 @@ What it protects against, and what it does not: [SECURITY.md](SECURITY.md).
 
 ## License
 
-Triple M is free and open source under the [MIT License](LICENSE).
+Nytem is free and open source under the [MIT License](LICENSE).

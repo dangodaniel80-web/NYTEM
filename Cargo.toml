@@ -1,12 +1,12 @@
 # Workspace: one repository, two crates.
-# - triple-m-core: the library with the capability registry and agent logic.
-# - triple-m-cli: the command-line program that users run.
+# - nytem-core: the library with the capability registry and agent logic.
+# - nytem-cli: the command-line program that users run.
 [workspace]
 resolver = "2"
-members = ["crates/triple-m-core", "crates/triple-m-cli"]
+members = ["crates/nytem-core", "crates/nytem-cli"]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/dangodaniel80-web/triple-m"
