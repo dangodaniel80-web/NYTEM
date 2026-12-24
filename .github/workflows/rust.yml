@@ -48,16 +48,16 @@ jobs:
         run: cargo test --workspace
 
       - name: Run the list command
-        run: cargo run -q -p hoot-cli -- list
+        run: cargo run -q -p mynte-cli -- list
 
       - name: Build the program
-        run: cargo build -p hoot-cli
+        run: cargo build -p mynte-cli
 
       - name: Smoke test the real program in a fresh folder
         shell: bash
         run: |
-          BIN=target/debug/hoot
-          if [ -f target/debug/hoot.exe ]; then BIN=target/debug/hoot.exe; fi
+          BIN=target/debug/mynte
+          if [ -f target/debug/mynte.exe ]; then BIN=target/debug/mynte.exe; fi
           PY=$(command -v python3 || command -v python)
           "$PY" tools/smoke.py "$BIN"
 
@@ -65,24 +65,24 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p pkg && cp target/debug/hoot install/install.sh install/hoot.png install/hoot.icns pkg/
-          export HOOT_INSTALL_DIR="$RUNNER_TEMP/tm-bin"
-          mkdir -p "$HOOT_INSTALL_DIR" && echo old > "$HOOT_INSTALL_DIR/triple-m"
+          mkdir -p pkg && cp target/debug/mynte install/install.sh install/mynte.png install/mynte.icns pkg/
+          export MYNTE_INSTALL_DIR="$RUNNER_TEMP/tm-bin"
+          mkdir -p "$MYNTE_INSTALL_DIR" && echo old > "$MYNTE_INSTALL_DIR/triple-m"
           sh pkg/install.sh
-          "$HOOT_INSTALL_DIR/hoot" --version
+          "$MYNTE_INSTALL_DIR/mynte" --version
           # Someone who had Triple M can go on typing the old name.
-          "$HOOT_INSTALL_DIR/triple-m" --version
+          "$MYNTE_INSTALL_DIR/triple-m" --version
 
       # Downloads the latest release, as a person would. The program is an older one than this code.
       - name: Test the one-line installer (Linux and macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          export HOOT_INSTALL_DIR="$RUNNER_TEMP/tm-get"
+          export MYNTE_INSTALL_DIR="$RUNNER_TEMP/tm-get"
           sh install/get.sh
           # The latest release can still be one from before the new name.
-          PROGRAM="$HOOT_INSTALL_DIR/hoot"
-          if [ ! -f "$PROGRAM" ]; then PROGRAM="$HOOT_INSTALL_DIR/triple-m"; fi
+          PROGRAM="$MYNTE_INSTALL_DIR/mynte"
+          if [ ! -f "$PROGRAM" ]; then PROGRAM="$MYNTE_INSTALL_DIR/triple-m"; fi
           "$PROGRAM" --version
 
       - name: Test the one-line installer (Windows)
@@ -92,7 +92,7 @@ jobs:
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tm-get'
           Get-Content install/get.ps1 -Raw | Invoke-Expression
           # The latest release can still be one from before the new name.
-          $program = Join-Path $env:LOCALAPPDATA 'hoot\bin\hoot.exe'
+          $program = Join-Path $env:LOCALAPPDATA 'mynte\bin\mynte.exe'
           if (-not (Test-Path $program)) { $program = Join-Path $env:LOCALAPPDATA 'triple-m\bin\triple-m.exe' }
           & $program --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -103,12 +103,12 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          plutil -lint "$HOME/Applications/Hoot.app/Contents/Info.plist"
-          open "$HOME/Applications/Hoot.app"
+          plutil -lint "$HOME/Applications/Mynte.app/Contents/Info.plist"
+          open "$HOME/Applications/Mynte.app"
           sleep 15
-          pgrep -fl 'hoot window'
+          pgrep -fl 'mynte window'
           ! pgrep -f 'open-window'
-          pkill -f 'hoot window'
+          pkill -f 'mynte window'
 
       - name: Test the icon (Linux)
         if: runner.os == 'Linux'
@@ -117,7 +117,7 @@ jobs:
           python3 - <<'PY'
           import configparser, os, shlex, subprocess, time
           entry = configparser.ConfigParser(interpolation=None)
-          entry.read(os.path.expanduser("~/.local/share/applications/hoot.desktop"))
+          entry.read(os.path.expanduser("~/.local/share/applications/mynte.desktop"))
           program = subprocess.Popen(shlex.split(entry["Desktop Entry"]["Exec"]))
           time.sleep(3)
           assert program.poll() is None, "the window stopped"
@@ -129,36 +129,36 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force pkg | Out-Null
-          Copy-Item target/debug/hoot.exe, install/install.ps1, install/hoot.ico pkg/
+          Copy-Item target/debug/mynte.exe, install/install.ps1, install/mynte.ico pkg/
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'tm-local'
           # Someone who had Triple M can go on typing the old name.
           $old = Join-Path $env:LOCALAPPDATA 'triple-m\bin\triple-m.exe'
           New-Item -ItemType Directory -Force (Split-Path -Parent $old) | Out-Null
           Set-Content $old 'old'
           ./pkg/install.ps1 -NoPath
-          & (Join-Path $env:LOCALAPPDATA 'hoot\bin\hoot.exe') --version
+          & (Join-Path $env:LOCALAPPDATA 'mynte\bin\mynte.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & $old --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           foreach ($place in 'Desktop', 'Programs') {
-            $icon = Join-Path ([Environment]::GetFolderPath($place)) 'Hoot.lnk'
+            $icon = Join-Path ([Environment]::GetFolderPath($place)) 'Mynte.lnk'
             if (-not (Test-Path $icon)) { Write-Error "no icon: $icon"; exit 1 }
           }
           # Open it the way a double-click does.
           Start-Process $icon
           Start-Sleep 8
-          $running = Get-Process hoot -ErrorAction SilentlyContinue
-          if (-not $running) { Write-Error 'the icon did not start Hoot'; exit 1 }
+          $running = Get-Process mynte -ErrorAction SilentlyContinue
+          if (-not $running) { Write-Error 'the icon did not start Mynte'; exit 1 }
           # Installing again while it is open has to work, and leave the open one alone.
           powershell -NoProfile -ExecutionPolicy Bypass -File ./pkg/install.ps1 -NoPath -NoIcon
-          if ($LASTEXITCODE -ne 0) { Write-Error 'could not install while Hoot is open'; exit 1 }
-          $bin = Join-Path $env:LOCALAPPDATA 'hoot\bin'
-          & (Join-Path $bin 'hoot.exe') --version
+          if ($LASTEXITCODE -ne 0) { Write-Error 'could not install while Mynte is open'; exit 1 }
+          $bin = Join-Path $env:LOCALAPPDATA 'mynte\bin'
+          & (Join-Path $bin 'mynte.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (-not (Get-ChildItem $bin -Filter 'hoot.exe.old-*')) { Write-Error 'the open copy was not moved aside'; exit 1 }
-          if ($running | Where-Object { $_.HasExited }) { Write-Error 'the open Hoot was closed'; exit 1 }
+          if (-not (Get-ChildItem $bin -Filter 'mynte.exe.old-*')) { Write-Error 'the open copy was not moved aside'; exit 1 }
+          if ($running | Where-Object { $_.HasExited }) { Write-Error 'the open Mynte was closed'; exit 1 }
           $running | Stop-Process
           $running | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
           powershell -NoProfile -ExecutionPolicy Bypass -File ./pkg/install.ps1 -NoPath -NoIcon
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          if (Get-ChildItem $bin -Filter 'hoot.exe.old-*') { Write-Error 'the old copy was not cleaned up'; exit 1 }
+          if (Get-ChildItem $bin -Filter 'mynte.exe.old-*') { Write-Error 'the old copy was not cleaned up'; exit 1 }

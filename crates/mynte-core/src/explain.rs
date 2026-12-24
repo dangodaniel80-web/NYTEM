@@ -264,7 +264,7 @@ pub fn explain_text(
         client.provider(),
         removed
     );
-    report.push_str("Files changed (counted by hoot, not by the model):\n");
+    report.push_str("Files changed (counted by mynte, not by the model):\n");
     for (file, seen) in sections.iter().zip(&seen) {
         report.push_str(&format!("  {}  [{}]\n", file.summary(), seen.label()));
     }

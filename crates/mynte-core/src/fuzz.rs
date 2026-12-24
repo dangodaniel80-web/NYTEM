@@ -1,7 +1,7 @@
 //! Broken input for everything that reads text from a model, a project or the internet. None of it
 //! may crash or hang. `cargo test` tries a few hundred inputs, always the same ones. For a longer
 //! search with new input:
-//!   HOOT_FUZZ_SECONDS=60 cargo test --release -p hoot-core fuzz -- --nocapture
+//!   MYNTE_FUZZ_SECONDS=60 cargo test --release -p mynte-core fuzz -- --nocapture
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -244,7 +244,7 @@ const READERS: &[(&str, Reader)] = &[
 
 #[test]
 fn broken_input_never_crashes_or_hangs() {
-    let seconds: Option<u64> = std::env::var("HOOT_FUZZ_SECONDS")
+    let seconds: Option<u64> = std::env::var("MYNTE_FUZZ_SECONDS")
         .ok()
         .and_then(|s| s.parse().ok());
     let seed = match seconds {

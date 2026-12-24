@@ -1,13 +1,13 @@
 [package]
-name = "hoot-cli"
-description = "Command-line program for hoot."
+name = "mynte-cli"
+description = "Command-line program for mynte."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "hoot"
+name = "mynte"
 path = "src/main.rs"
 
 [dependencies]
@@ -24,7 +24,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt", "net", "time", "sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-hoot-core = { version = "0.3.6", path = "../hoot-core" }
+mynte-core = { version = "0.3.6", path = "../mynte-core" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

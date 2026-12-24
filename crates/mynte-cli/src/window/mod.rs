@@ -1,4 +1,4 @@
-//! `hoot window`: the agent in a browser window, for people who do not use a terminal.
+//! `mynte window`: the agent in a browser window, for people who do not use a terminal.
 //!
 //! A small server on this computer only. The threats and the defences are written down in
 //! docs/superpowers/specs/2026-12-22-proof-and-window-design.md; the tests at the end check them.
@@ -17,14 +17,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use hoot_core::actions::Mutation;
-use hoot_core::agent::{
+use mynte_core::actions::Mutation;
+use mynte_core::agent::{
     default_change_steps, AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
 };
-use hoot_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
-use hoot_core::secrets::strip_controls;
-use hoot_core::services::{service, SERVICES};
-use hoot_core::{client_from_settings, snapshot, CoreError, ModelClient};
+use mynte_core::proof::{find_check, run_proven, toggle, ProvenOutcome, Receipt};
+use mynte_core::secrets::strip_controls;
+use mynte_core::services::{service, SERVICES};
+use mynte_core::{client_from_settings, snapshot, CoreError, ModelClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -33,7 +33,7 @@ const SCRIPT: &str = include_str!("app.js");
 const STYLE: &str = include_str!("app.css");
 
 /// Every request except the page itself must carry the key in this header.
-const KEY_HEADER: &str = "x-hoot-key";
+const KEY_HEADER: &str = "x-mynte-key";
 /// Only this page's own script and style may run or load, and nobody may frame it.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -379,7 +379,7 @@ async fn only_this_page(State(app): State<Shared>, request: Request, next: Next)
         read_to_end(request).await;
         refuse(
             StatusCode::FORBIDDEN,
-            "This request did not come from the Hoot window.",
+            "This request did not come from the Mynte window.",
         )
     };
     let headers = response.headers_mut();
@@ -427,7 +427,7 @@ async fn need_key(State(app): State<Shared>, request: Request, next: Next) -> Re
         read_to_end(request).await;
         return refuse(
             StatusCode::UNAUTHORIZED,
-            "This page is no longer connected. Open Hoot again from its icon.",
+            "This page is no longer connected. Open Mynte again from its icon.",
         );
     }
     app.lock().last_seen = Instant::now();
@@ -449,7 +449,7 @@ async fn enter(State(app): State<Shared>, Json(body): Json<Enter>) -> Response {
     if !good {
         return refuse(
             StatusCode::UNAUTHORIZED,
-            "Hoot is already open in another tab. If you closed it, open Hoot again from its icon.",
+            "Mynte is already open in another tab. If you closed it, open Mynte again from its icon.",
         );
     }
     inner.entry_code = None;
@@ -593,7 +593,7 @@ fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient
         AgentEvent::Snapshotted { .. } => app.say("note", "Saved a copy of your files first."),
         _ => {}
     };
-    let approver: Option<hoot_core::agent::Approver<'_>> = match mode {
+    let approver: Option<mynte_core::agent::Approver<'_>> = match mode {
         Mode::Look => None,
         _ => Some(&mut approve),
     };
@@ -618,7 +618,7 @@ fn work(app: &App, root: &Path, goal: &str, look: bool, client: &dyn ModelClient
         .unwrap_or_default();
     let mut inner = app.lock();
     inner.history.push(format!(
-        "Person: {}\nHoot: {measured}{}",
+        "Person: {}\nMynte: {measured}{}",
         short(goal, 200),
         short(&outcome.report.replace('\n', " "), 300)
     ));
@@ -806,7 +806,7 @@ async fn choose_model(State(app): State<Shared>, Json(body): Json<NewModel>) -> 
     if key_name.is_some() && !crate::setup::is_plain_key(&key) {
         return refuse(StatusCode::BAD_REQUEST, "That does not look like a key.");
     }
-    if hoot_core::model::local_only() && service.is_none_or(|s| s.name != "local") {
+    if mynte_core::model::local_only() && service.is_none_or(|s| s.name != "local") {
         return refuse(
             StatusCode::BAD_REQUEST,
             "Offline mode is on, so only a model on this computer can be used.",
@@ -856,7 +856,7 @@ fn open_browser(url: &str) -> bool {
         .is_ok()
 }
 
-/// `hoot window`: serves the page until it is stopped or left alone.
+/// `mynte window`: serves the page until it is stopped or left alone.
 pub fn run(root: Option<PathBuf>, open: bool) -> Result<()> {
     let project = match root {
         Some(root) => match check_project(&root) {
@@ -873,7 +873,7 @@ pub fn run(root: Option<PathBuf>, open: bool) -> Result<()> {
     });
     let memory = crate::setup::config_path().map(|p| p.with_file_name("last-window.json"));
     serve(project, memory, make, |url| {
-        println!("Hoot is open in your browser. Keep this window open while you use it.");
+        println!("Mynte is open in your browser. Keep this window open while you use it.");
         if !open || !open_browser(url) {
             println!("Open this link yourself. It works once:\n  {url}");
         }
@@ -906,7 +906,7 @@ fn serve(
                 // Nobody is there to answer a question or to read the result.
                 watched.stop.store(true, Ordering::Relaxed);
                 if !watched.lock().running {
-                    println!("No page has been open for a while, so Hoot stopped.");
+                    println!("No page has been open for a while, so Mynte stopped.");
                     break;
                 }
             }

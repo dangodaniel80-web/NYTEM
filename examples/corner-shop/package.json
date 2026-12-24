@@ -1,7 +1,7 @@
 {
   "name": "corner-shop",
   "version": "1.0.0",
-  "description": "A grocery shop website, to practise on with hoot",
+  "description": "A grocery shop website, to practise on with mynte",
   "private": true,
   "type": "module",
   "engines": { "node": ">=20" },

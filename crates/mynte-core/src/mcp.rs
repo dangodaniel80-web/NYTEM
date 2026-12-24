@@ -1,17 +1,17 @@
-//! A Model Context Protocol (MCP) server, so Claude Code and other AI tools can use hoot.
+//! A Model Context Protocol (MCP) server, so Claude Code and other AI tools can use mynte.
 //!
 //! The protocol is JSON-RPC 2.0, one message per line, over standard input and output. This
-//! module only turns one incoming line into one reply line; `hoot mcp` does the reading and
+//! module only turns one incoming line into one reply line; `mynte mcp` does the reading and
 //! writing.
 //!
 //! What the tools can do is deliberately small, and it is fixed here, not chosen by the tool that
 //! calls them:
 //! - they work on one project folder, set when the server starts. A caller cannot pick another;
 //! - they never edit or delete project files and never run project commands. The one thing they
-//!   write is a snapshot, under `.hoot/snapshots`. A restore is shown as a preview only: to
-//!   apply it, run `hoot restore` yourself;
+//!   write is a snapshot, under `.mynte/snapshots`. A restore is shown as a preview only: to
+//!   apply it, run `mynte restore` yourself;
 //! - the tools that use a model send the uncommitted change to the model you configured
-//!   (`HOOT_PROVIDER`), with credentials removed, and say so in their description;
+//!   (`MYNTE_PROVIDER`), with credentials removed, and say so in their description;
 //! - every result has credentials removed before it is returned.
 
 use std::path::PathBuf;
@@ -51,7 +51,7 @@ struct ToolDef {
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "snapshot",
-        description: "Saves a copy of the project's files to .hoot/snapshots so changes can be undone later. Writes only there. Does not copy .env, .git or target/. Returns the snapshot id.",
+        description: "Saves a copy of the project's files to .mynte/snapshots so changes can be undone later. Writes only there. Does not copy .env, .git or target/. Returns the snapshot id.",
         args: &[],
     },
     ToolDef {
@@ -61,7 +61,7 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "restore_preview",
-        description: "Shows which files a snapshot would put back. A preview only: nothing is changed. To apply it, the user runs `hoot restore <id> --yes` themselves.",
+        description: "Shows which files a snapshot would put back. A preview only: nothing is changed. To apply it, the user runs `mynte restore <id> --yes` themselves.",
         args: &[("id", "the snapshot id from list_snapshots")],
     },
     ToolDef {
@@ -76,22 +76,22 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "review_change",
-        description: "A model reviews the uncommitted change in the project and reports bugs and risks. The change is sent to the model configured for hoot, with credentials removed first.",
+        description: "A model reviews the uncommitted change in the project and reports bugs and risks. The change is sent to the model configured for mynte, with credentials removed first.",
         args: &[],
     },
     ToolDef {
         name: "explain_change",
-        description: "A model explains the uncommitted change for a human reviewer and lists what to check first. The change is sent to the model configured for hoot, with credentials removed first.",
+        description: "A model explains the uncommitted change for a human reviewer and lists what to check first. The change is sent to the model configured for mynte, with credentials removed first.",
         args: &[],
     },
     ToolDef {
         name: "check_written_rules",
-        description: "A model says which written project rules (AGENTS.md, CLAUDE.md, rules.toml descriptions) the uncommitted change breaks. The rules and the change are sent to the model configured for hoot, with credentials removed first.",
+        description: "A model says which written project rules (AGENTS.md, CLAUDE.md, rules.toml descriptions) the uncommitted change breaks. The rules and the change are sent to the model configured for mynte, with credentials removed first.",
         args: &[],
     },
     ToolDef {
         name: "investigate",
-        description: "Runs hoot's own read-only agent: a model decides step by step which checks to run on the project (changed files, diff, rules, dependencies, review) and writes a report. It cannot change anything. It can take a few minutes and sends the change to the configured model, with credentials removed first.",
+        description: "Runs mynte's own read-only agent: a model decides step by step which checks to run on the project (changed files, diff, rules, dependencies, review) and writes a report. It cannot change anything. It can take a few minutes and sends the change to the configured model, with credentials removed first.",
         args: &[("goal", "what to find out, in plain words (up to 500 bytes)")],
     },
 ];
@@ -148,9 +148,9 @@ impl Server {
         json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "hoot", "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": "mynte", "version": env!("CARGO_PKG_VERSION")},
             "instructions": format!(
-                "hoot checks and reviews the project at {}. Its tools never edit or delete project files and never run project commands. Tools that use a model send the uncommitted change to the model the user configured, with credentials removed.",
+                "mynte checks and reviews the project at {}. Its tools never edit or delete project files and never run project commands. Tools that use a model send the uncommitted change to the model the user configured, with credentials removed.",
                 self.root.display()
             ),
         })
@@ -214,7 +214,7 @@ impl Server {
         let manifest = snapshot::create(&self.root, &id, snapshot::DEFAULT_LIMIT_BYTES)
             .map_err(|e| e.to_string())?;
         Ok(format!(
-            "Snapshot {id} saved: {} files. Restore it with: hoot restore {id} --yes",
+            "Snapshot {id} saved: {} files. Restore it with: mynte restore {id} --yes",
             manifest.files.len()
         ))
     }
@@ -366,7 +366,7 @@ mod tests {
         );
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(reply["result"]["serverInfo"]["name"], "hoot");
+        assert_eq!(reply["result"]["serverInfo"]["name"], "mynte");
         assert!(reply["result"]["capabilities"]["tools"].is_object());
     }
 

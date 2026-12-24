@@ -1,18 +1,18 @@
 # Guide
 
-The details of every command. To get started, read the [README](../README.md). `hoot COMMAND --help` explains one command.
+The details of every command. To get started, read the [README](../README.md). `mynte COMMAND --help` explains one command.
 
 ## The chat screen
 
-Run `hoot` with no command (or `hoot chat --root path/to/project`) to open a coloured, interactive screen. Type a goal in plain words and watch the agent work, step by step. The agent is the same one as the `do` command, with the same limits and the same snapshot before the first change.
+Run `mynte` with no command (or `mynte chat --root path/to/project`) to open a coloured, interactive screen. Type a goal in plain words and watch the agent work, step by step. The agent is the same one as the `do` command, with the same limits and the same snapshot before the first change.
 
 - You can just talk to it. Greetings, questions and chat get a direct answer in a few words, and it remembers the last few messages. When you ask for a job, it does the work with its tools. `/model` tells you which provider is answering and that your code goes there. The screen says when another model makes the plan or takes over.
-- It starts in **autonomous** mode: it changes things without asking, and takes a snapshot first. `/ask` makes it show each change and wait for one key: `y` yes, `n` no, `a` yes to all from now on. `/read` makes it look only. `/auto` goes back to autonomous. Set `HOOT_MODE=ask` (or `read`) in `.env` to start in another mode.
+- It starts in **autonomous** mode: it changes things without asking, and takes a snapshot first. `/ask` makes it show each change and wait for one key: `y` yes, `n` no, `a` yes to all from now on. `/read` makes it look only. `/auto` goes back to autonomous. Set `MYNTE_MODE=ask` (or `read`) in `.env` to start in another mode.
 - **Jobs:** `/fix` finds what is broken, fixes it and proves it (`/fix src/` looks only there). `/check` does the same but only reports. `/test` runs your project's tests without the AI. `/review` reviews your own uncommitted change.
-- **Undo:** `/changes` shows what the last job changed, line by line. `/undo` puts those files back and `/redo` brings the agent's version back. This still works after you close Hoot. `/snapshots` and `/restore ID` go back to an older copy of the whole project.
+- **Undo:** `/changes` shows what the last job changed, line by line. `/undo` puts those files back and `/redo` brings the agent's version back. This still works after you close Mynte. `/snapshots` and `/restore ID` go back to an older copy of the whole project.
 - **Other:** `/model` lets you pick a service and then one of its models with the arrow keys, `/new` forgets the conversation, `/status`, `/steps N`, `/help`, `/quit`. Ctrl+C stops a job, also while the model is thinking.
 - The older names `/charge`, `/look` and `/fallback` still work.
-- `/color lavender|coral|cyan|blue|violet|green|amber` changes the accent colour. Set `HOOT_COLOR` in `.env` to keep one. Set `NO_COLOR=1` for no colour.
+- `/color lavender|coral|cyan|blue|violet|green|amber` changes the accent colour. Set `MYNTE_COLOR` in `.env` to keep one. Set `NO_COLOR=1` for no colour.
 - Each job is a separate run. It gets the last few messages, not what the job before it read.
 - Without a keyboard (for example when piped), changes are refused unless the mode is autonomous.
 
@@ -21,37 +21,37 @@ Run `hoot` with no command (or `hoot chat --root path/to/project`) to open a col
 `do` runs the agent once, without the chat screen. (Its older name, `agent --goal "..."`, still works.) You give it a goal, and a model decides for itself, step by step, which tool to use next, reads what comes back, and writes a report.
 
 ```bash
-hoot do
-hoot do "check whether the new dependency is real"
+mynte do
+mynte do "check whether the new dependency is real"
 ```
 
 Read-only, it can use these tools, and only these: `search`, `list_files`, `read_file`, `changed_files`, `read_diff`, `read_rules`, `rules_check`, `dependency_check`, and three that hand a job to another model call: `review_change`, `explain_change` and `check_written_rules` (the same jobs as the `review`, `explain` and `rules-review` commands, each one model call that sends the change to the model, credentials removed). The model chooses which, in what order, and when to stop. It prints each step as it happens.
 
-After a job, these work without the AI: `hoot changes` shows what it changed, `hoot undo` puts that back, `hoot redo` brings it again, and `hoot test` runs your project's tests.
+After a job, these work without the AI: `mynte changes` shows what it changed, `mynte undo` puts that back, `mynte redo` brings it again, and `mynte test` runs your project's tests.
 
 **By default it is autonomous:** it edits, deletes, runs commands and installs without asking. To change that:
 
 ```bash
-hoot do "fix the failing test"        # autonomous (default)
-hoot do --ask "fix the failing test"  # asks before each change (y = yes, n = no, a = yes to all)
-hoot do --read-only                   # looks only
+mynte do "fix the failing test"        # autonomous (default)
+mynte do --ask "fix the failing test"  # asks before each change (y = yes, n = no, a = yes to all)
+mynte do --read-only                   # looks only
 ```
 
 In the default and `--ask` modes it gets these extra tools: `write_file`, `replace_text`, `insert_text`, `delete_path` and `run_command`. Installing is done with `run_command`, for example `cargo add serde` or `npm install left-pad`.
 
-- **A snapshot is taken before the first change**, in both change modes. `hoot undo` puts the last job back. Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
+- **A snapshot is taken before the first change**, in both change modes. `mynte undo` puts the last job back. Restore puts old files back and removes files the agent wrote, unless you changed them since. Files made by a program it ran stay. `.env`, `.git`, `target/`, `node_modules`, `.venv`, `venv` and `__pycache__` are not in snapshots. A project holds at most 50: when it is full, the agent's oldest snapshot is dropped, never one you took yourself.
 - **Commands run in a sandbox on Linux and Mac.** They can write only in the project, the temporary folder and the folders where package managers keep downloads. They cannot read the usual places for keys and logins in your home folder, such as `.ssh`, `.aws` and browser profiles. A `pip` command may also write where Python keeps packages. They can still use the network, and they can change anything in the project. A command has no shell and stops after 10 minutes.
-  - **Windows has no sandbox yet**, and neither do Linux systems older than kernel 5.13. There, commands run with your own permissions. `hoot doctor` and `/status` say which it is.
-  - If a tool you trust does not work in it, put `HOOT_SANDBOX=off` in your own settings file. A project's `.env` cannot do that.
+  - **Windows has no sandbox yet**, and neither do Linux systems older than kernel 5.13. There, commands run with your own permissions. `mynte doctor` and `/status` say which it is.
+  - If a tool you trust does not work in it, put `MYNTE_SANDBOX=off` in your own settings file. A project's `.env` cannot do that.
   - Run as root (for example in a container), it protects less: a command may then read what other programs were started with.
 - **One more try.** If the project's check passed before and fails after, the agent sees what failed and gets one more try. If the check still fails, everything is put back.
-- **Refused in code, whatever the model says:** paths outside the project, `..`, symbolic links, `.git`, `.hoot`, `.env` files and key files (`.pem`, `.key`, `id_rsa` and similar); a list of programs (and programs that start other programs, such as `env` and `xargs`) that can wipe a disk or take over the machine (`sudo`, `format`, `dd`, `shutdown`), delete outside the snapshot (`rm`, `del`), send files out (`curl`, `wget`, `ssh`, `scp`), or run unchecked text (`sh`, `bash`, `cmd`, `powershell`); and `git push`, `git clean`, `git reset --hard`. The list is a guard against mistakes. It is not complete, and a program such as `python` could still do these things.
+- **Refused in code, whatever the model says:** paths outside the project, `..`, symbolic links, `.git`, `.mynte`, `.env` files and key files (`.pem`, `.key`, `id_rsa` and similar); a list of programs (and programs that start other programs, such as `env` and `xargs`) that can wipe a disk or take over the machine (`sudo`, `format`, `dd`, `shutdown`), delete outside the snapshot (`rm`, `del`), send files out (`curl`, `wget`, `ssh`, `scp`), or run unchecked text (`sh`, `bash`, `cmd`, `powershell`); and `git push`, `git clean`, `git reset --hard`. The list is a guard against mistakes. It is not complete, and a program such as `python` could still do these things.
 - Commands start without any environment variable whose name contains KEY, TOKEN, SECRET or PASSWORD, so they do not inherit your API keys.
 - File contents it reads and the output of its commands are sent to the model, with credentials removed first. Text in a file can try to give the model orders. In autonomous mode that is a real risk, so do not point it at code you do not trust.
 - A job can be up to 2,000 letters. For more, put the details in a file and name it.
 - It stops after `--max-steps` steps: 60 by default with NVIDIA, Qwen, DeepSeek or Gemini, 25 with Groq or a model on your computer, and at most 80. With `--read-only` it is 8.
-- **Big projects.** How much Hoot reads at once follows from the model. NVIDIA, Qwen, DeepSeek and Gemini get up to 160 KB in one step and 16 KB of a file at a time. Groq's free tier allows about 6 KB in one step and 3 KB of a file, so it suits small jobs, also inside a big project. In a test on a project of 18,000 lines, the free Groq models found and fixed an easy bug, but not a harder one. The free NVIDIA models fixed both. With NVIDIA it also added small new features that touch two files, with a test: 5 of 6 tries worked, and one ran out of steps. Larger features were not tested, so ask for those in parts. After a failed check the big model makes a new plan, up to three in one job. When some tests failed before the job began, the receipt says how many failed before and after. A job on a big project can use more than a million tokens, which matters for the paid models.
-- **Hard jobs.** `HOOT_POWER=high` lets the big model of NVIDIA, Qwen or DeepSeek do every step. It is stronger and slower, and with the paid ones it costs more.
+- **Big projects.** How much Mynte reads at once follows from the model. NVIDIA, Qwen, DeepSeek and Gemini get up to 160 KB in one step and 16 KB of a file at a time. Groq's free tier allows about 6 KB in one step and 3 KB of a file, so it suits small jobs, also inside a big project. In a test on a project of 18,000 lines, the free Groq models found and fixed an easy bug, but not a harder one. The free NVIDIA models fixed both. With NVIDIA it also added small new features that touch two files, with a test: 5 of 6 tries worked, and one ran out of steps. Larger features were not tested, so ask for those in parts. After a failed check the big model makes a new plan, up to three in one job. When some tests failed before the job began, the receipt says how many failed before and after. A job on a big project can use more than a million tokens, which matters for the paid models.
+- **Hard jobs.** `MYNTE_POWER=high` lets the big model of NVIDIA, Qwen or DeepSeek do every step. It is stronger and slower, and with the paid ones it costs more.
 - Limits are enforced in code, not left to the model: a fixed number of steps, a fixed tool list, and each tool checks its own input. `read_diff` serves only files in the change. `dependency_check` takes only `Cargo.toml`, `package.json` or `requirements.txt` inside the project, and does not follow links.
 - Credentials are removed from the goal and from every tool result before they are sent. Every request stays within the provider's size limit, dropping the oldest results first.
 - What it reads is sent to the model: the change and your written rules. A dependency check looks package names up on crates.io, npm or PyPI.
@@ -60,7 +60,7 @@ In the default and `--ask` modes it gets these extra tools: `write_file`, `repla
 
 ## Model settings
 
-The [README](../README.md#models) lists the models. These settings go in your own settings file: `%APPDATA%\hoot\config.env` on Windows, `~/.config/hoot/config.env` elsewhere.
+The [README](../README.md#models) lists the models. These settings go in your own settings file: `%APPDATA%\mynte\config.env` on Windows, `~/.config/mynte/config.env` elsewhere.
 
 - **Paid, trial and local models are used only when you choose them.** `auto` never picks one, not even as a backup, and a project's `.env` cannot switch one on.
 - **Qwen on Alibaba Cloud.** Use a key from the Singapore region of Model Studio. One job can make up to 25 calls, and thinking is billed too. New accounts may get a free amount: turn on "Free Quota Only" there if you do not want to be billed after it. Alibaba's new models cost less than the old ones:
@@ -87,25 +87,25 @@ The [README](../README.md#models) lists the models. These settings go in your ow
   - Another planner: `DEEPSEEK_MODEL`. Flash for everything: `DEEPSEEK_MODEL=deepseek-flash`. Pro for everything: `DEEPSEEK_FAST_MODEL=off`.
   - DeepSeek keeps data in China and may train on it unless you opt out. Do not use it with code that may not leave your company.
   - V4.1 Flash 1017, R1 and V3 are no longer offered by DeepSeek itself.
-- **A daily limit for the paid models.** Hoot counts the tokens that Qwen and DeepSeek use together and stops at 1,000,000 a day. Change it with `HOOT_DAILY_TOKENS` in your own settings file; `0` stops all use. `/status` shows today's count. A token is about four letters. This is a count of tokens, not of money, and a request that failed halfway may be billed without being counted, so set a limit at the provider too. The day changes at midnight UTC.
+- **A daily limit for the paid models.** Mynte counts the tokens that Qwen and DeepSeek use together and stops at 1,000,000 a day. Change it with `MYNTE_DAILY_TOKENS` in your own settings file; `0` stops all use. `/status` shows today's count. A token is about four letters. This is a count of tokens, not of money, and a request that failed halfway may be billed without being counted, so set a limit at the provider too. The day changes at midnight UTC.
 - **NVIDIA uses two models.** A quick one, `nvidia/nemotron-3.5-lightning-30b-a3b`, looks around, searches and edits. Just before the first edit a big one, `nvidia/nemotron-3-ultra-550b-a55b`, reads what was found and writes the plan. The big one also does the reviews, and takes over if the quick one gives two unusable replies in a row. A job that edits nothing needs no plan. When the big one gives no plan within 75 seconds, the work goes on without it.
-  - Pick another model from the list with `/model` or `hoot model nvidia`. It is asked a small question first, and is not saved when it gives no answer within a minute. On 22 December 2026 Step 5, Kimi K3.1, MiniMax M3.1 and GLM 5.3 gave none.
+  - Pick another model from the list with `/model` or `mynte model nvidia`. It is asked a small question first, and is not saved when it gives no answer within a minute. On 22 December 2026 Step 5, Kimi K3.1, MiniMax M3.1 and GLM 5.3 gave none.
   - By hand, another planner: `NVIDIA_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. Another quick model: `NVIDIA_FAST_MODEL`. One model for everything: `NVIDIA_FAST_MODEL=off`.
   - It is a free trial for testing, with a limit of about 40 requests a minute. NVIDIA records what is sent, so do not use it with private code.
-- **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `HOOT_LOCAL_MODEL=qwen3.8:27b` is a smaller download (about 18 GB) for one graphics card. `HOOT_LOCAL_MODEL` takes any other name too, and `HOOT_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
+- **On your own computer.** Install Ollama, set its context length to 32k or more (`OLLAMA_CONTEXT_LENGTH=32768`; it can start much smaller, and then cuts off what it is sent), and run `ollama pull qwen4:35b-a3b`. The download is about 37 GB, and it needs about 25 GB of memory to spare. `MYNTE_LOCAL_MODEL=qwen3.8:27b` is a smaller download (about 18 GB) for one graphics card. `MYNTE_LOCAL_MODEL` takes any other name too, and `MYNTE_LOCAL_PORT` another port. Only this computer can be used, and Ollama's cloud models are refused.
 - **Not tested yet with the real services:** the Qwen, DeepSeek and local models were tested against stand-ins only. NVIDIA and Groq were tested on small real jobs.
 
 The free cloud models:
 
-- **Groq (free tier), the default.** Create a free key yourself at https://console.groq.com and put `GROQ_API_KEY` in `.env`. The default model is `qwen/qwen3.8-27b`. It is on Groq's own model list, and it followed this program's edit instructions in testing. The biggest free one, `openai/gpt-oss-120b`, makes the plan before the first edit, or takes over when the default one gets stuck or reaches its limit for the minute. On the free tier that limit often comes after about 4 steps, so the big model then makes the edits. The screen says when it changes. With `HOOT_PROVIDER=groq` it only plans: nothing takes over.
+- **Groq (free tier), the default.** Create a free key yourself at https://console.groq.com and put `GROQ_API_KEY` in `.env`. The default model is `qwen/qwen3.8-27b`. It is on Groq's own model list, and it followed this program's edit instructions in testing. The biggest free one, `openai/gpt-oss-120b`, makes the plan before the first edit, or takes over when the default one gets stuck or reaches its limit for the minute. On the free tier that limit often comes after about 4 steps, so the big model then makes the edits. The screen says when it changes. With `MYNTE_PROVIDER=groq` it only plans: nothing takes over.
   - The free tier allowed 100 requests a day and 8,000 tokens a minute for each model on 22 December 2026. A job took about 9 to 11 requests in testing, so expect roughly 10 jobs a day. Groq can change this: see https://console.groq.com/settings/limits.
-  - One model for everything: `HOOT_POWER=high` (GPT-OSS 120B), `HOOT_POWER=low` (GPT-OSS 20B), or name one with `GROQ_MODEL`.
-- **Gemini (free tier).** Create a free key in [Google AI Studio](https://aistudio.google.com) and set `HOOT_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` (copy a current model name from AI Studio, such as `gemini-3.5-flash-lite`; some models have tighter daily free limits or temporary high-demand errors, so switch to another free model if one is busy). Put these in `%APPDATA%\hoot\config.env` on Windows, `~/.config/hoot/config.env` on Mac/Linux, or a `.env` file in your project (keep `.env` in `.gitignore`).
-- **Power level.** The models run on the provider's computers, so your own PC's size does not matter. `HOOT_POWER=high` uses the largest free model (`openai/gpt-oss-120b`), `balanced` (default) uses `qwen/qwen3.8-27b`, and `low` uses the lightest and quickest (`openai/gpt-oss-20b`). `GROQ_MODEL` overrides it. `/model` shows which one is answering.
-- **`HOOT_PROVIDER=auto` (the default).** Uses Groq first. If it is rate-limited or keeps giving unusable replies, a second free model takes over (Gemini if you set it up, otherwise the second Groq model), and the screen tells you. When a free model hits its limit mid-run, the two models take turns. A daily limit is not waited for, because it will not clear in a minute.
-- **Offline mode.** `hoot --local-only ...` or `HOOT_LOCAL_ONLY=1` uses no cloud model and asks no package registry, so Hoot itself sends nothing out. The offline checks work (`rules`, `snapshot`, `restore`, `checks`), and so does a model on your own computer. A program the agent runs on your say-so can still use the network.
+  - One model for everything: `MYNTE_POWER=high` (GPT-OSS 120B), `MYNTE_POWER=low` (GPT-OSS 20B), or name one with `GROQ_MODEL`.
+- **Gemini (free tier).** Create a free key in [Google AI Studio](https://aistudio.google.com) and set `MYNTE_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GEMINI_MODEL` (copy a current model name from AI Studio, such as `gemini-3.5-flash-lite`; some models have tighter daily free limits or temporary high-demand errors, so switch to another free model if one is busy). Put these in `%APPDATA%\mynte\config.env` on Windows, `~/.config/mynte/config.env` on Mac/Linux, or a `.env` file in your project (keep `.env` in `.gitignore`).
+- **Power level.** The models run on the provider's computers, so your own PC's size does not matter. `MYNTE_POWER=high` uses the largest free model (`openai/gpt-oss-120b`), `balanced` (default) uses `qwen/qwen3.8-27b`, and `low` uses the lightest and quickest (`openai/gpt-oss-20b`). `GROQ_MODEL` overrides it. `/model` shows which one is answering.
+- **`MYNTE_PROVIDER=auto` (the default).** Uses Groq first. If it is rate-limited or keeps giving unusable replies, a second free model takes over (Gemini if you set it up, otherwise the second Groq model), and the screen tells you. When a free model hits its limit mid-run, the two models take turns. A daily limit is not waited for, because it will not clear in a minute.
+- **Offline mode.** `mynte --local-only ...` or `MYNTE_LOCAL_ONLY=1` uses no cloud model and asks no package registry, so Mynte itself sends nothing out. The offline checks work (`rules`, `snapshot`, `restore`, `checks`), and so does a model on your own computer. A program the agent runs on your say-so can still use the network.
 
-Hoot is an agent that checks, reviews, explains and edits a project and keeps safety snapshots. It is not a code generator.
+Mynte is an agent that checks, reviews, explains and edits a project and keeps safety snapshots. It is not a code generator.
 
 ## How the agent works like an engineer
 
@@ -116,33 +116,33 @@ The agent follows a few engineering habits, written into its instructions and ch
 - **Proof before "done".** After it edits or deletes files, it may not finish until a command it ran has finished successfully (the tests or the build). A command that fails does not count, and neither does one that only looks around or installs, such as `ls`, `git diff` or `npm install`. If it tries, it is sent back once. If nothing can be run, it must say plainly that the work was not verified.
 - It must not weaken or delete a test to make it pass, and its report says what it changed, what it ran and what that showed.
 
-These habits are in the spirit of "agentic engineering" and of [pstack](https://flaviocopes.com/pstack) (a verification-first set of workflows for coding agents, as described in public write-ups; I have not read its source). Hoot does not include pstack's skills or code; the rules above are its own and are small.
+These habits are in the spirit of "agentic engineering" and of [pstack](https://flaviocopes.com/pstack) (a verification-first set of workflows for coding agents, as described in public write-ups; I have not read its source). Mynte does not include pstack's skills or code; the rules above are its own and are small.
 
 ## Review a change with a model
 
 `review` sends the uncommitted change in a git repository to a model and prints its review.
 
 ```bash
-hoot review --root path/to/repo
+mynte review --root path/to/repo
 ```
 
 - **Free by default.** These two are free. [Model settings](#model-settings) lists the others:
-  - `groq` (cloud, free tier): set `HOOT_PROVIDER=groq` and `GROQ_API_KEY`. Create the key yourself at https://console.groq.com. The diff is sent to Groq, so check its data policy before reviewing private code. Set `GROQ_MODEL` to change the model (default `qwen/qwen3.8-27b`).
-  - `gemini` (cloud, free tier): set `HOOT_PROVIDER=gemini`, `GEMINI_API_KEY` (create it yourself in Google AI Studio) and `GEMINI_MODEL`. There is no built-in default model, because Google renames them: copy a current name from AI Studio (for example `gemini-3.5-flash-lite`). It uses Google's [OpenAI-compatible endpoint](https://ai.google.dev/gemini-api/docs/openai). Your code is sent to Google, so check its data policy. Free-tier rate and daily limits vary by model in AI Studio.
+  - `groq` (cloud, free tier): set `MYNTE_PROVIDER=groq` and `GROQ_API_KEY`. Create the key yourself at https://console.groq.com. The diff is sent to Groq, so check its data policy before reviewing private code. Set `GROQ_MODEL` to change the model (default `qwen/qwen3.8-27b`).
+  - `gemini` (cloud, free tier): set `MYNTE_PROVIDER=gemini`, `GEMINI_API_KEY` (create it yourself in Google AI Studio) and `GEMINI_MODEL`. There is no built-in default model, because Google renames them: copy a current name from AI Studio (for example `gemini-3.5-flash-lite`). It uses Google's [OpenAI-compatible endpoint](https://ai.google.dev/gemini-api/docs/openai). Your code is sent to Google, so check its data policy. Free-tier rate and daily limits vary by model in AI Studio.
   - Anthropic is disabled in this build.
 - Credentials are removed from the diff before it is sent. The diff is capped at 12 KB, because Groq's free tier allows only about 8,000 tokens a minute. A cut diff is reported.
 - The command says which provider receives the diff before it runs.
-- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start. Only Hoot's own settings are taken from it (`HOOT_...`, `GROQ_...`, `GEMINI_...`, `RUST_LOG`). It cannot choose a paid, trial or local model: that goes in your own settings file.
+- Settings can go in a `.env` file in the folder you run the command from. Copy `.env.example` to start. Only Mynte's own settings are taken from it (`MYNTE_...`, `GROQ_...`, `GEMINI_...`, `RUST_LOG`). It cannot choose a paid, trial or local model: that goes in your own settings file.
 
 ## Explain a change
 
 `explain` writes a short summary of the uncommitted change for a reviewer, and lists what to check first.
 
 ```bash
-hoot explain --root path/to/repo
+mynte explain --root path/to/repo
 ```
 
-- The list of files, with added and removed line counts, is counted by Hoot itself, not by the model.
+- The list of files, with added and removed line counts, is counted by Mynte itself, not by the model.
 - A model writes the rest: what the change does, up to five things to check first (each quotes the exact line), and what it could not judge. Line numbers it gives can be off by one or two, so trust the quoted line.
 - Whole files are sent in order up to the provider's size limit (12 KB). The report says, for each file, whether the model saw all of it, part of it, or none of it.
 - Credentials are removed before sending.
@@ -154,7 +154,7 @@ hoot explain --root path/to/repo
 `rules-review` sends your written rules and the uncommitted change to a model, and asks which rules the change breaks. It covers rules that `rules` cannot check because they are written as prose.
 
 ```bash
-hoot rules-review --root path/to/repo
+mynte rules-review --root path/to/repo
 ```
 
 - It reads only these files in the project folder: `AGENTS.md`, `CLAUDE.md`, and the rule descriptions in `rules.toml`. No other file is read, and links are not followed.
@@ -181,7 +181,7 @@ files = ["rs"]
 - Exit code 1 if any line breaks a rule.
 
 ```bash
-hoot rules --root path/to/project
+mynte rules --root path/to/project
 ```
 
 ## Run project checks
@@ -200,7 +200,7 @@ command = ["cargo", "test", "--workspace"]
 - Exit code 1 if any check fails, times out, or cannot start.
 
 ```bash
-hoot checks --root path/to/project
+mynte checks --root path/to/project
 ```
 
 ## Check dependencies
@@ -208,7 +208,7 @@ hoot checks --root path/to/project
 `check-deps` reads a dependency file and checks each name against its public registry: crates.io (`Cargo.toml`), npm (`package.json`) or PyPI (`requirements.txt`). It reports names that do not exist, and names first published within 30 days.
 
 ```bash
-hoot check-deps Cargo.toml
+mynte check-deps Cargo.toml
 ```
 
 - Exit code 1 if any name is missing, invalid, or could not be checked. A recent name is a warning only.
@@ -217,28 +217,28 @@ hoot check-deps Cargo.toml
 
 ## Snapshots
 
-`snapshot` saves a copy of the working tree in `.hoot/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore deletes nothing except files the agent wrote after that snapshot, and only while they are unchanged; the preview lists them. `.env`, `.git` and `target/` are never copied, and snapshots are kept out of git.
+`snapshot` saves a copy of the working tree in `.mynte/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore deletes nothing except files the agent wrote after that snapshot, and only while they are unchanged; the preview lists them. `.env`, `.git` and `target/` are never copied, and snapshots are kept out of git.
 
 ```bash
-hoot snapshot
-hoot snapshots
-hoot restore <id>        # dry run
-hoot restore <id> --yes  # make the changes
+mynte snapshot
+mynte snapshots
+mynte restore <id>        # dry run
+mynte restore <id> --yes  # make the changes
 ```
 
-## Use Hoot from Claude Code and other AI tools (MCP)
+## Use Mynte from Claude Code and other AI tools (MCP)
 
-`hoot mcp --root path/to/project` runs Hoot as an MCP server on standard input and output, so tools that speak MCP can call it. It is started by the tool, not typed into.
+`mynte mcp --root path/to/project` runs Mynte as an MCP server on standard input and output, so tools that speak MCP can call it. It is started by the tool, not typed into.
 
 ```bash
 # Claude Code (run from your project folder; the model settings go in with -e):
-claude mcp add hoot -e HOOT_PROVIDER=groq -e GROQ_API_KEY=your-key -- hoot mcp --root .
+claude mcp add mynte -e MYNTE_PROVIDER=groq -e GROQ_API_KEY=your-key -- mynte mcp --root .
 ```
 
-Other tools that take an MCP server entry use the same command: `hoot` with the arguments `mcp --root <folder>`. Use the full path to `hoot.exe` on Windows.
+Other tools that take an MCP server entry use the same command: `mynte` with the arguments `mcp --root <folder>`. Use the full path to `mynte.exe` on Windows.
 
 - Tools offered: `snapshot`, `list_snapshots`, `restore_preview`, `check_rules`, `check_dependencies`, `review_change`, `explain_change`, `check_written_rules` and `investigate` (the read-only agent).
-- It never edits or deletes project files and never runs project commands. It writes only snapshots, in `.hoot/snapshots`. A restore is a preview only: you apply it yourself with `hoot restore`.
+- It never edits or deletes project files and never runs project commands. It writes only snapshots, in `.mynte/snapshots`. A restore is a preview only: you apply it yourself with `mynte restore`.
 - The caller cannot pick another folder: it works on the one `--root` given at start.
 - Tools that use a model send the uncommitted change to the model you configured, with credentials removed. Results have credentials removed too.
 - Standard output carries only protocol messages. Logs go to standard error.
@@ -248,7 +248,7 @@ Other tools that take an MCP server entry use the same command: `hoot` with the 
 `run` runs read-only capabilities at the same time. Each step is `capability=input`:
 
 ```bash
-hoot run dependency-check=Cargo.toml rules-check=path/to/project
+mynte run dependency-check=Cargo.toml rules-check=path/to/project
 ```
 
 - Up to 4 steps run at once, and a plan holds at most 20 steps. Each step has 60 seconds.

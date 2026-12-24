@@ -1,4 +1,4 @@
-//! Core library for hoot: the capability trait, the registry, the problem
+//! Core library for mynte: the capability trait, the registry, the problem
 //! backlog and a runner that enforces a time limit.
 
 pub mod actions;

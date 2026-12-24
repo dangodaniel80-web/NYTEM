@@ -22,7 +22,7 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SHOWN: usize = 160;
 
 /// Directories never checked, at any depth. Build output, git data, snapshots.
-const SKIPPED_DIRS: &[&str] = &[".git", "target", ".hoot", ".triple-m", "node_modules"];
+const SKIPPED_DIRS: &[&str] = &[".git", "target", ".mynte", ".triple-m", "node_modules"];
 /// Files never checked, because they can hold secrets.
 const SKIPPED_FILES: &[&str] = &[".env"];
 

@@ -1,12 +1,12 @@
-# Hoot
+# Mynte
 
-Hoot (`hoot`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
+Mynte (`mynte`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
 
 ## What makes it different: proven, or put back
 
-Most AI coding tools change your files and then tell you it worked. Hoot does not ask you to take the AI's word for it.
+Most AI coding tools change your files and then tell you it worked. Mynte does not ask you to take the AI's word for it.
 
-- **The program measures, not the AI.** Before the agent's first change, Hoot runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
+- **The program measures, not the AI.** Before the agent's first change, Mynte runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
 - **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
 - **Broken work does not stay.** If the check passed before and fails after, the agent gets one more try. If it still fails, or fewer tests pass than before, your files are put back and checked again. The agent's version is kept as a snapshot.
 - **Your own edits are safe.** Files you change while it works, or after it, are left alone and named.
@@ -32,27 +32,27 @@ irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/ge
 
 These download the latest release, check that it arrived whole, and install it for your user only. No admin rights are needed. You can read them first: [get.sh](install/get.sh) and [get.ps1](install/get.ps1).
 
-**If you had Triple M:** that is the old name of Hoot. Run the line above. Your key, your settings and the saved copies of your projects keep working, and so does the command `triple-m`.
+**If you had Triple M:** that is the old name of Mynte. Run the line above. Your key, your settings and the saved copies of your projects keep working, and so does the command `triple-m`.
 
-**To update**, run the same line again. On Windows this also works while Hoot is open: close that window and open it again to get the new version.
+**To update**, run the same line again. On Windows this also works while Mynte is open: close that window and open it again to get the new version.
 
 Then close the terminal, open a new one, and connect the free AI model. You need a free Groq key from https://console.groq.com (no card):
 
 ```bash
-hoot setup
+mynte setup
 ```
 
-**What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\hoot\config.env` on Windows, `~/.config/hoot/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
+**What `setup` does:** it asks for your Groq key once. Nothing is shown while you type or paste it. It checks the key with Groq, then saves it in your own user folder (`%APPDATA%\mynte\config.env` on Windows, `~/.config/mynte/config.env` elsewhere). The key is not saved in a project, so it cannot be committed by accident, and it is never printed.
 
 **Then, in any project folder:**
 
 ```bash
-hoot
+mynte
 ```
 
 That opens the chat screen. Type `hello`, or tell it what to fix. It changes files without asking and takes a snapshot first. Type `/ask` if you want to be asked before each change.
 
-If something does not work, `hoot doctor` says what is missing. You do **not** need Rust, Python or Node to run Hoot, but your own projects may need their tools.
+If something does not work, `mynte doctor` says what is missing. You do **not** need Rust, Python or Node to run Mynte, but your own projects may need their tools.
 
 ## Commands
 
@@ -75,38 +75,38 @@ In the chat screen:
 Without the chat screen:
 
 ```bash
-hoot do "fix the failing test"
-hoot changes
-hoot undo
-hoot redo
-hoot test
+mynte do "fix the failing test"
+mynte changes
+mynte undo
+mynte redo
+mynte test
 ```
 
-`hoot --help` lists the rest. Every command is explained in [the guide](docs/GUIDE.md).
+`mynte --help` lists the rest. Every command is explained in [the guide](docs/GUIDE.md).
 
 ## Try it on a practice project
 
-Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Hoot works. [Buggy Shop](examples/buggy-shop) is smaller.
+Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Mynte works. [Buggy Shop](examples/buggy-shop) is smaller.
 
 ## Use it in your editor
 
-**In the terminal panel.** Open your project, open the terminal inside the editor, and type `hoot`:
+**In the terminal panel.** Open your project, open the terminal inside the editor, and type `mynte`:
 
 - VS Code and Cursor: **Terminal → New Terminal**
 - JetBrains (IntelliJ, PyCharm, WebStorm): **View → Tool Windows → Terminal**
 
 If it says the command is not found, close the editor completely and open it again, so it sees the new program.
 
-**From the editor's own AI (optional).** The AI chat in your editor can use Hoot's checks and reviews. These tools only look: they do not change your project's files. Run `hoot setup` first, then add one file to your project.
+**From the editor's own AI (optional).** The AI chat in your editor can use Mynte's checks and reviews. These tools only look: they do not change your project's files. Run `mynte setup` first, then add one file to your project.
 
 VS Code, in `.vscode/mcp.json`:
 
 ```json
 {
   "servers": {
-    "hoot": {
+    "mynte": {
       "type": "stdio",
-      "command": "hoot",
+      "command": "mynte",
       "args": ["mcp", "--root", "${workspaceFolder}"]
     }
   }
@@ -118,19 +118,19 @@ Cursor, in `.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "hoot": {
-      "command": "hoot",
+    "mynte": {
+      "command": "mynte",
       "args": ["mcp", "--root", "${workspaceFolder}"]
     }
   }
 }
 ```
 
-No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#use-hoot-from-claude-code-and-other-ai-tools-mcp).
+No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#use-mynte-from-claude-code-and-other-ai-tools-mcp).
 
 ## Models
 
-Hoot starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `hoot model`, and pick a service and a model with the arrow keys.
+Mynte starts with a free cloud model, and nothing costs money unless you turn it on yourself. To switch, type `/model` in the chat screen or `mynte model`, and pick a service and a model with the arrow keys.
 
 | Name | Model | Cost | Where your code goes |
 |---|---|---|---|
@@ -150,24 +150,24 @@ Hoot starts with a free cloud model, and nothing costs money unless you turn it 
 This is optional and free:
 
 ```bash
-hoot window
+mynte window
 ```
 
 This opens the same agent in your browser, with buttons instead of commands: paste your free Groq key, choose a project folder, and say what you want. It asks before each change, shows the receipt, and has one button to undo, also after a restart. It runs on your computer only and stops when no page has been open for 15 minutes. How it is protected: [the design](docs/superpowers/specs/2026-12-22-proof-and-window-design.md).
 
 ## Install by hand
 
-1. Get the file for your system from the **Releases** page: `hoot-windows-x64.zip`, `hoot-macos-arm64.tar.gz` or `hoot-linux-x64.tar.gz`.
-2. Unpack it. On Windows, double-click `install.cmd`. On a Mac or Linux, run `sh hoot/install.sh`.
+1. Get the file for your system from the **Releases** page: `mynte-windows-x64.zip`, `mynte-macos-arm64.tar.gz` or `mynte-linux-x64.tar.gz`.
+2. Unpack it. On Windows, double-click `install.cmd`. On a Mac or Linux, run `sh mynte/install.sh`.
 
-This way also adds an icon that opens the browser window. Leave it out with `HOOT_NO_ICON=1`, or `-NoIcon` on Windows.
+This way also adds an icon that opens the browser window. Leave it out with `MYNTE_NO_ICON=1`, or `-NoIcon` on Windows.
 
 ### Check your download
 
 Downloads from v0.3.0 on carry a free proof from GitHub that they were built from this project and not changed since. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and use the name of your file:
 
 ```bash
-gh attestation verify hoot-windows-x64.zip --repo dangodaniel80-web/triple-m
+gh attestation verify mynte-windows-x64.zip --repo dangodaniel80-web/triple-m
 ```
 
 If this fails, do not run the file. Each download also has a `.sha256` file next to it. The proof does not remove the warnings below.
@@ -179,10 +179,10 @@ If this fails, do not run the file. Each download also has a `.sha256` file next
 You need Rust (stable). Install it from https://rustup.rs.
 
 ```bash
-cargo build --release -p hoot-cli
+cargo build --release -p mynte-cli
 ```
 
-The program is `target/release/hoot` (`hoot.exe` on Windows). Tests: `cargo test --workspace`.
+The program is `target/release/mynte` (`mynte.exe` on Windows). Tests: `cargo test --workspace`.
 
 ## Safety
 
@@ -190,4 +190,4 @@ What it protects against, and what it does not: [SECURITY.md](SECURITY.md).
 
 ## License
 
-Hoot is free and open source under the [MIT License](LICENSE).
+Mynte is free and open source under the [MIT License](LICENSE).

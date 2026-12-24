@@ -1,9 +1,9 @@
 # Workspace: one repository, two crates.
-# - hoot-core: the library with the capability registry and agent logic.
-# - hoot-cli: the command-line program that users run.
+# - mynte-core: the library with the capability registry and agent logic.
+# - mynte-cli: the command-line program that users run.
 [workspace]
 resolver = "2"
-members = ["crates/hoot-core", "crates/hoot-cli"]
+members = ["crates/mynte-core", "crates/mynte-cli"]
 
 [workspace.package]
 version = "0.3.6"

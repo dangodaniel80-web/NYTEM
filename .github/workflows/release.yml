@@ -1,6 +1,6 @@
 name: release
 
-# Builds hoot for Windows, macOS and Linux and attaches the downloads to a GitHub release.
+# Builds mynte for Windows, macOS and Linux and attaches the downloads to a GitHub release.
 # It runs when a version tag such as v0.1.0 is pushed. Nothing else triggers it.
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
         run: |
           # Publishing a release on the website also pushes the tag, so it may be there already.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "hoot $TAG" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "mynte $TAG" \
             --notes "Download the file for your system, unpack it, and run the installer inside. No Rust or other tools needed. See the README for the two-minute setup."
 
   build:
@@ -69,35 +69,35 @@ jobs:
           persist-credentials: false
 
       - name: Build
-        run: cargo build --release --locked -p hoot-cli
+        run: cargo build --release --locked -p mynte-cli
 
       - name: Smoke test the release program
         shell: bash
         run: |
-          BIN=target/release/hoot
-          if [ -f target/release/hoot.exe ]; then BIN=target/release/hoot.exe; fi
+          BIN=target/release/mynte
+          if [ -f target/release/mynte.exe ]; then BIN=target/release/mynte.exe; fi
           PY=$(command -v python3 || command -v python)
           "$PY" tools/smoke.py "$BIN"
 
       - name: Package
         shell: bash
         run: |
-          mkdir -p stage/hoot
-          if [ -f target/release/hoot.exe ]; then
-            cp target/release/hoot.exe stage/hoot/
-            cp install/install.ps1 install/install.cmd install/hoot.ico stage/hoot/
+          mkdir -p stage/mynte
+          if [ -f target/release/mynte.exe ]; then
+            cp target/release/mynte.exe stage/mynte/
+            cp install/install.ps1 install/install.cmd install/mynte.ico stage/mynte/
           else
-            cp target/release/hoot stage/hoot/
-            cp install/install.sh install/hoot.png install/hoot.icns stage/hoot/
-            chmod +x stage/hoot/install.sh stage/hoot/hoot
+            cp target/release/mynte stage/mynte/
+            cp install/install.sh install/mynte.png install/mynte.icns stage/mynte/
+            chmod +x stage/mynte/install.sh stage/mynte/mynte
           fi
-          cp README.md LICENSE stage/hoot/ 2>/dev/null || cp README.md stage/hoot/
-          FILE="hoot-${{ matrix.name }}.${{ matrix.ext }}"
+          cp README.md LICENSE stage/mynte/ 2>/dev/null || cp README.md stage/mynte/
+          FILE="mynte-${{ matrix.name }}.${{ matrix.ext }}"
           cd stage
           if [ "${{ matrix.ext }}" = "zip" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path hoot -DestinationPath ../$FILE"
+            powershell -NoProfile -Command "Compress-Archive -Path mynte -DestinationPath ../$FILE"
           else
-            tar czf "../$FILE" hoot
+            tar czf "../$FILE" mynte
           fi
           cd ..
           if command -v sha256sum >/dev/null 2>&1; then sha256sum "$FILE" > "$FILE.sha256"; else shasum -a 256 "$FILE" > "$FILE.sha256"; fi

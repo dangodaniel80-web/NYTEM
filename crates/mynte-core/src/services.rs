@@ -32,10 +32,10 @@ const QUICK_LIMIT: Duration = Duration::from_secs(60);
 /// Small enough for the 32,000 token window the README asks you to set.
 const LOCAL_INPUT_BYTES: usize = 24_000;
 /// The most tokens a day that a paid service may use, unless you set another number.
-pub const DAILY_TOKENS: &str = "HOOT_DAILY_TOKENS";
+pub const DAILY_TOKENS: &str = "MYNTE_DAILY_TOKENS";
 const DEFAULT_DAILY_TOKENS: u64 = 1_000_000;
 /// The file where they are counted. The program sets this itself.
-pub const USAGE_FILE: &str = "HOOT_USAGE_FILE";
+pub const USAGE_FILE: &str = "MYNTE_USAGE_FILE";
 
 /// The port Ollama listens on.
 const LOCAL_PORT: u16 = 11434;
@@ -74,7 +74,7 @@ impl NoThinking {
 /// One service that speaks the common chat format.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Service {
-    /// The value of `HOOT_PROVIDER`.
+    /// The value of `MYNTE_PROVIDER`.
     pub name: &'static str,
     pub label: &'static str,
     /// Up to the version, or empty for this computer.
@@ -111,7 +111,7 @@ pub const SERVICES: &[Service] = &[
             no_thinking: NoThinking::Flag,
         }),
         paid: true,
-        notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Hoot reads is sent to Alibaba Cloud.",
+        notice: "Paid. Alibaba Cloud charges your account for what each job uses, and what Mynte reads is sent to Alibaba Cloud.",
     },
     Service {
         name: "deepseek",
@@ -128,7 +128,7 @@ pub const SERVICES: &[Service] = &[
             no_thinking: NoThinking::Type,
         }),
         paid: true,
-        notice: "Paid. DeepSeek takes what each job uses from the balance you put in. What Hoot reads is sent to DeepSeek, which keeps data in China and may train on it unless you opt out.",
+        notice: "Paid. DeepSeek takes what each job uses from the balance you put in. What Mynte reads is sent to DeepSeek, which keeps data in China and may train on it unless you opt out.",
     },
     Service {
         name: "nvidia",
@@ -153,12 +153,12 @@ pub const SERVICES: &[Service] = &[
         base: "",
         key_setting: None,
         page: "https://ollama.com/download",
-        model_setting: "HOOT_LOCAL_MODEL",
+        model_setting: "MYNTE_LOCAL_MODEL",
         default_model: "qwen4:35b-a3b",
         limit_field: "max_tokens",
         quick: None,
         paid: false,
-        notice: "Free, and what Hoot reads stays on this computer. It needs a strong computer, with about 25 GB of memory to spare.",
+        notice: "Free, and what Mynte reads stays on this computer. It needs a strong computer, with about 25 GB of memory to spare.",
     },
 ];
 
@@ -335,7 +335,7 @@ pub fn model_settings(
             model.map(str::to_string),
         ),
         // It picks a model too, for every service.
-        ("HOOT_POWER", None),
+        ("MYNTE_POWER", None),
     ];
     if let Some(quick) = service.and_then(|s| s.quick.as_ref()) {
         settings.push((quick.setting, model.map(|_| "off".to_string())));
@@ -343,7 +343,7 @@ pub fn model_settings(
     settings
 }
 
-/// The service behind a `HOOT_PROVIDER` value, or `None` for the free cloud ones.
+/// The service behind a `MYNTE_PROVIDER` value, or `None` for the free cloud ones.
 pub fn service(provider: &str) -> Option<&'static Service> {
     let name = provider.trim().to_ascii_lowercase();
     let name = if name == "ollama" { "local" } else { &name };
@@ -477,20 +477,20 @@ impl ServiceClient {
             // Ollama passes models with these names on to its own cloud.
             if model.to_ascii_lowercase().ends_with("cloud") {
                 return Err(CoreError::Setting(format!(
-                    "The model '{model}' does not run on this computer: Ollama sends it to its cloud. Choose another HOOT_LOCAL_MODEL."
+                    "The model '{model}' does not run on this computer: Ollama sends it to its cloud. Choose another MYNTE_LOCAL_MODEL."
                 )));
             }
             // Only the port can be set, so this can never be an address somewhere else.
-            let port: u16 = match get("HOOT_LOCAL_PORT") {
+            let port: u16 = match get("MYNTE_LOCAL_PORT") {
                 Some(text) => text.trim().parse().map_err(|_| {
-                    CoreError::Setting(format!("HOOT_LOCAL_PORT '{text}' is not a port number"))
+                    CoreError::Setting(format!("MYNTE_LOCAL_PORT '{text}' is not a port number"))
                 })?,
                 None => LOCAL_PORT,
             };
             base = format!("http://127.0.0.1:{port}/v1");
         }
         // The highest power level lets the big model do every step, for hard jobs.
-        let alone = get("HOOT_POWER")
+        let alone = get("MYNTE_POWER")
             .is_some_and(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "high" | "strong"));
         let quick = service.quick.as_ref().filter(|_| !alone).and_then(|quick| {
             let name = get(quick.setting).map(|m| m.trim().to_string());
@@ -623,7 +623,7 @@ impl ServiceClient {
         if let Some(meter) = &self.meter {
             if meter.used(&day) >= meter.limit {
                 return Err(self.fail(format!(
-                    "Hoot stopped before spending more: today's {} tokens for {} are used up. This is your own setting, {DAILY_TOKENS}. Raise it in your settings file, use another model, or go on tomorrow.",
+                    "Mynte stopped before spending more: today's {} tokens for {} are used up. This is your own setting, {DAILY_TOKENS}. Raise it in your settings file, use another model, or go on tomorrow.",
                     meter.limit, self.service.label
                 )));
             }
@@ -978,7 +978,7 @@ mod tests {
             assert_eq!(list.iter().filter(|c| c.model.is_none()).count(), 1);
             let Some(service) = service else { continue };
             for choice in list {
-                let mut settings = vec![("HOOT_POWER", "high"), (service.model_setting, "old")];
+                let mut settings = vec![("MYNTE_POWER", "high"), (service.model_setting, "old")];
                 settings.extend(service.key_setting.map(|name| (name, "k")));
                 let chosen = model_settings(Some(service), choice.model);
                 settings.retain(|(name, _)| !chosen.iter().any(|(n, _)| n == name));
@@ -992,7 +992,7 @@ mod tests {
         }
         assert_eq!(
             model_settings(None, Some("m")),
-            [("GROQ_MODEL", Some("m".to_string())), ("HOOT_POWER", None)]
+            [("GROQ_MODEL", Some("m".to_string())), ("MYNTE_POWER", None)]
         );
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
             ("high", "deepseek-v4-pro"),
             ("balanced", "deepseek-flash, planned by deepseek-v4-pro"),
         ] {
-            let settings = [("DEEPSEEK_API_KEY", "k"), ("HOOT_POWER", power)];
+            let settings = [("DEEPSEEK_API_KEY", "k"), ("MYNTE_POWER", power)];
             let c = client("deepseek", &settings).unwrap();
             assert_eq!(c.model_name(), name);
             assert_eq!(c.planner().is_none(), power == "high");
@@ -1064,14 +1064,14 @@ mod tests {
 
     #[test]
     fn a_local_model_can_only_be_on_this_computer() {
-        let c = client("ollama", &[("HOOT_LOCAL_PORT", "1234")]).unwrap();
+        let c = client("ollama", &[("MYNTE_LOCAL_PORT", "1234")]).unwrap();
         assert_eq!(c.base, "http://127.0.0.1:1234/v1");
         for port in ["evil.example/", "1@evil.example", "99999"] {
-            assert!(client("local", &[("HOOT_LOCAL_PORT", port)]).is_err());
+            assert!(client("local", &[("MYNTE_LOCAL_PORT", port)]).is_err());
         }
         // Ollama runs these in its own cloud.
         for model in ["gpt-oss:120b-cloud", "qwen4:cloud"] {
-            assert!(client("local", &[("HOOT_LOCAL_MODEL", model)]).is_err());
+            assert!(client("local", &[("MYNTE_LOCAL_MODEL", model)]).is_err());
         }
     }
 
@@ -1104,7 +1104,7 @@ mod tests {
             }
             asked
         });
-        let c = client("local", &[("HOOT_LOCAL_PORT", port.as_str())]).unwrap();
+        let c = client("local", &[("MYNTE_LOCAL_PORT", port.as_str())]).unwrap();
         c.check().unwrap();
         assert_eq!(
             c.complete_json(&request()).unwrap(),

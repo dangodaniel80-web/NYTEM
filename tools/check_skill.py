@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Security checks for the hoot repository.
+"""Security checks for the mynte repository.
 
 Run:  python3 tools/check_skill.py [repo_root]
 
@@ -25,7 +25,7 @@ from typing import Iterator, NamedTuple
 
 # Top-level entries allowed in the repo. Anything else (hooks/, .mcp.json, commands/,
 # agents/, bin/, settings.json, .claude-plugin/, ...) fails, because a Claude Code plugin can run
-# or load it. hoot is a program, not a plugin, so it has no plugin folder.
+# or load it. mynte is a program, not a plugin, so it has no plugin folder.
 TOP_LEVEL_ALLOWED = {
     ".github", "tools", "crates", "docs", "install", "examples",
     "README.md", "SECURITY.md", "LICENSE", ".gitignore",
@@ -34,7 +34,7 @@ TOP_LEVEL_ALLOWED = {
 # Local-only, git-ignored entries that are never published. Their names are not checked
 # against the allowlist. Note: a file listed here is still scanned for secrets, and a
 # folder listed here is not walked at all (build output in target/ is never scanned).
-TOP_LEVEL_IGNORED = {".git", ".superpowers", "target", ".hoot", ".triple-m", ".env"}
+TOP_LEVEL_IGNORED = {".git", ".superpowers", "target", ".mynte", ".triple-m", ".env"}
 
 # Variation selectors are not "format" characters but can carry hidden text the same way.
 VARIATION_SELECTOR_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))

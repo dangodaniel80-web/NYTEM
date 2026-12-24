@@ -1,6 +1,6 @@
 //! Snapshots: copies of the working tree, taken before an agent run and restored on request.
 //!
-//! A snapshot is stored under `.hoot/snapshots/<id>/`: the copies in `files/`, next to a
+//! A snapshot is stored under `.mynte/snapshots/<id>/`: the copies in `files/`, next to a
 //! `manifest.json` that records the SHA-256 and size of every file. Restore checks the stored
 //! copies against the manifest before it writes anything.
 //!
@@ -24,7 +24,7 @@ use crate::registry::is_valid_id;
 pub const DEFAULT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The folder in a project that holds its snapshots, and its name before the program was renamed.
-const HOME: &str = ".hoot";
+const HOME: &str = ".mynte";
 const OLD_HOME: &str = ".triple-m";
 const MANIFEST: &str = "manifest.json";
 /// The folder inside a snapshot that holds the copied files, so a project file named
@@ -241,7 +241,7 @@ pub fn store(root: &Path) -> PathBuf {
     home(root).join("snapshots")
 }
 
-/// Puts a `.gitignore` in `.hoot` so `git add .` never commits snapshots, which can hold
+/// Puts a `.gitignore` in `.mynte` so `git add .` never commits snapshots, which can hold
 /// copies of files the project itself ignores.
 fn keep_out_of_git(root: &Path) -> Result<(), CoreError> {
     let dir = home(root);
@@ -639,7 +639,7 @@ fn checked_relative_path(path: &str) -> Result<PathBuf, CoreError> {
         match component {
             Component::Normal(part) => {
                 // A snapshot never holds these, so a manifest that names one was not made by
-                // hoot. Refusing them stops a planted snapshot from writing git hooks or
+                // mynte. Refusing them stops a planted snapshot from writing git hooks or
                 // the secrets file. A colon or a trailing dot or space can name something else
                 // on Windows, such as a stream of another file.
                 let name = part.to_string_lossy();
@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(manifest.files[1].bytes, 5);
         assert!(dir
             .path()
-            .join(".hoot/snapshots/snap-1/manifest.json")
+            .join(".mynte/snapshots/snap-1/manifest.json")
             .is_file());
     }
 
@@ -847,7 +847,7 @@ mod tests {
             err,
             CoreError::SnapshotTooLarge { bytes: 5, limit: 4 }
         ));
-        assert!(!dir.path().join(".hoot/snapshots/too-big").exists());
+        assert!(!dir.path().join(".mynte/snapshots/too-big").exists());
     }
 
     #[test]
@@ -907,7 +907,7 @@ mod tests {
         write(dir.path(), "a.txt", "hello");
         write(dir.path(), "b.txt", "other");
         create(dir.path(), "s1", DEFAULT_LIMIT_BYTES).unwrap();
-        write(dir.path(), ".hoot/snapshots/s1/files/b.txt", "tampered");
+        write(dir.path(), ".mynte/snapshots/s1/files/b.txt", "tampered");
         write(dir.path(), "a.txt", "changed");
         let err = restore(dir.path(), "s1", true).unwrap_err();
         assert!(matches!(err, CoreError::SnapshotCorrupt(ref p) if p == "b.txt"));
@@ -919,7 +919,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         write(dir.path(), "a.txt", "hello");
         create(dir.path(), "s1", DEFAULT_LIMIT_BYTES).unwrap();
-        let manifest = dir.path().join(".hoot/snapshots/s1/manifest.json");
+        let manifest = dir.path().join(".mynte/snapshots/s1/manifest.json");
         let text = fs::read_to_string(&manifest)
             .unwrap()
             .replace("\"a.txt\"", "\"../escape.txt\"");
@@ -941,7 +941,7 @@ mod tests {
     fn plant(dir: &TempDir, fake_path: &str) {
         write(dir.path(), "a.txt", "hello");
         create(dir.path(), "snap-x", DEFAULT_LIMIT_BYTES).unwrap();
-        let store = dir.path().join(".hoot/snapshots/snap-x");
+        let store = dir.path().join(".mynte/snapshots/snap-x");
         let files = store.join(FILES);
         let target = files.join(fake_path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -961,7 +961,7 @@ mod tests {
             ".git/hooks/pre-commit",
             ".env",
             "sub/.git/config",
-            ".hoot/x",
+            ".mynte/x",
             "a.txt:stream",
             "a.txt.",
         ] {
@@ -1033,10 +1033,10 @@ mod tests {
     fn a_snapshot_from_an_older_version_can_still_be_restored() {
         let dir = TempDir::new().unwrap();
         write(dir.path(), "a.txt", "changed");
-        write(dir.path(), ".hoot/snapshots/old/a.txt", "hello");
+        write(dir.path(), ".mynte/snapshots/old/a.txt", "hello");
         write(
             dir.path(),
-            ".hoot/snapshots/old/manifest.json",
+            ".mynte/snapshots/old/manifest.json",
             &format!(
                 r#"{{"schema_version":1,"id":"old","created_unix":1,"files":[{{"path":"a.txt","sha256":"{HELLO_SHA}","bytes":5}}]}}"#
             ),
@@ -1067,7 +1067,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         write(dir.path(), "a.txt", "hello");
         create(dir.path(), "g", DEFAULT_LIMIT_BYTES).unwrap();
-        assert_eq!(read(dir.path(), ".hoot/.gitignore"), "*\n");
+        assert_eq!(read(dir.path(), ".mynte/.gitignore"), "*\n");
     }
 
     #[test]

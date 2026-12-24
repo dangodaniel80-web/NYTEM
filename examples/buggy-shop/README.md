@@ -1,6 +1,6 @@
-# Buggy shop: a practice project for hoot
+# Buggy shop: a practice project for mynte
 
-This tiny Python project has bugs on purpose, so you can watch hoot find and fix them.
+This tiny Python project has bugs on purpose, so you can watch mynte find and fix them.
 
 - `total()` skips the first price
 - `discount()` treats 10 as 1000%
@@ -11,7 +11,7 @@ Try it (you need Python):
 
 ```bash
 cd examples/buggy-shop
-hoot
+mynte
 ```
 
 Then type `/fix`. It runs the tests, fixes the bugs, installs the missing package and proves the tests pass.

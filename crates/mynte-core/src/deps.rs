@@ -21,7 +21,7 @@ pub const REQUEST_GAP: Duration = Duration::from_secs(1);
 
 /// The user agent sent to registries. It names the tool and project, and no person.
 pub const USER_AGENT: &str =
-    "hoot/0.1 (dependency check; https://github.com/dangodaniel80-web/triple-m)";
+    "mynte/0.1 (dependency check; https://github.com/dangodaniel80-web/triple-m)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ecosystem {
@@ -315,7 +315,7 @@ impl HttpRegistry {
     pub fn from_env() -> Result<Self, CoreError> {
         if crate::model::local_only() {
             return Err(CoreError::Setting(
-                "Local-only mode is on, so package names are not looked up on crates.io, npm or PyPI. Turn local-only off (HOOT_LOCAL_ONLY=0) to check dependencies.".to_string(),
+                "Local-only mode is on, so package names are not looked up on crates.io, npm or PyPI. Turn local-only off (MYNTE_LOCAL_ONLY=0) to check dependencies.".to_string(),
             ));
         }
         let config = ureq::Agent::config_builder()

@@ -5,7 +5,7 @@
 //! approver first (you, or a standing "yes" in autonomous mode), and a snapshot is taken before
 //! the first one. Limits that are enforced here, in code:
 //! - every path must be relative and inside the project, with no `..` and no symbolic links;
-//! - `.git`, `.hoot`, `.env` files and key files can be neither read nor changed;
+//! - `.git`, `.mynte`, `.env` files and key files can be neither read nor changed;
 //! - a command runs without a shell, in the project folder, for at most two minutes, and without
 //!   any environment variable that looks like a secret;
 //! - a short list of programs is refused: ones that can wipe a disk, take over the machine, or
@@ -102,7 +102,7 @@ pub fn is_change_tool(name: &str) -> bool {
 /// Names that can be neither read nor changed.
 pub(crate) fn is_protected_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if [".git", ".hoot", ".triple-m"].contains(&lower.as_str()) {
+    if [".git", ".mynte", ".triple-m"].contains(&lower.as_str()) {
         return true;
     }
     if lower == ".env"
@@ -172,7 +172,7 @@ pub fn confine(root: &Path, text: &str) -> Result<PathBuf, String> {
         }
         if part.to_str().is_some_and(is_protected_name) {
             return Err(format!(
-                "'{}' is protected (git data, secrets, keys and hoot's own files) and cannot be read or changed.",
+                "'{}' is protected (git data, secrets, keys and mynte's own files) and cannot be read or changed.",
                 part.to_string_lossy()
             ));
         }
@@ -1526,7 +1526,7 @@ mod tests {
             ".env.local",
             ".git/config",
             "a/.git/hooks/x",
-            ".hoot/snapshots",
+            ".mynte/snapshots",
             ".triple-m/snapshots",
             "keys/server.pem",
             "id_rsa",
@@ -1710,12 +1710,12 @@ mod tests {
     #[test]
     fn a_command_runs_without_a_shell_and_without_secrets() {
         let d = dir();
-        std::env::set_var("HOOT_TEST_API_KEY", "super-secret");
+        std::env::set_var("MYNTE_TEST_API_KEY", "super-secret");
         let command: Vec<String> = ["printenv"].iter().map(|s| s.to_string()).collect();
         if let Ok(out) = apply(d.path(), &Mutation::Run { command }) {
             assert!(out.contains("exit code 0"));
             assert!(!out.contains("super-secret"));
-            assert!(!out.contains("HOOT_TEST_API_KEY"));
+            assert!(!out.contains("MYNTE_TEST_API_KEY"));
         }
         // Shell syntax is plain text to the program, never run.
         let echo: Vec<String> = ["echo", "hi", ";", "touch", "pwned"]
