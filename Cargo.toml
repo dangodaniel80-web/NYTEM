@@ -9,7 +9,7 @@ members = ["crates/nytem-core", "crates/nytem-cli"]
 version = "0.4.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/dangodaniel80-web/triple-m"
+repository = "https://github.com/dangodaniel80-web/nytem"
 
 # The download. It waits for the AI most of the time, so small matters more than fast.
 [profile.release]

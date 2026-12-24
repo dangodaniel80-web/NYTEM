@@ -21,13 +21,13 @@ A check proves only what it tests, and no program can spot every way to weaken a
 **Mac (Apple chip) and Linux**, in the terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/nytem/main/install/get.sh | sh
 ```
 
 **Windows**, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.ps1 | iex
+irm https://raw.githubusercontent.com/dangodaniel80-web/nytem/main/install/get.ps1 | iex
 ```
 
 These download the latest release, check that it arrived whole, and install it for your user only. No admin rights are needed. You can read them first: [get.sh](install/get.sh) and [get.ps1](install/get.ps1).
@@ -167,8 +167,10 @@ This way also adds an icon that opens the browser window. Leave it out with `NYT
 Downloads from v0.3.0 on carry a free proof from GitHub that they were built from this project and not changed since. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and use the name of your file:
 
 ```bash
-gh attestation verify nytem-windows-x64.zip --repo dangodaniel80-web/triple-m
+gh attestation verify nytem-windows-x64.zip --repo dangodaniel80-web/nytem
 ```
+
+The project was called `triple-m` when v0.4.0 and older were built, and the proof keeps that name. For those versions, end the command with `dangodaniel80-web/triple-m`.
 
 If this fails, do not run the file. Each download also has a `.sha256` file next to it. The proof does not remove the warnings below.
 

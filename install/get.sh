@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs nytem for the terminal with one line, on a Mac with an Apple chip or on Linux:
-#   curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/nytem/main/install/get.sh | sh
 # It downloads the latest release, checks that it arrived whole, and runs the installer inside it.
 # No admin, no sudo, no icon. Read it first: it is short.
 set -eu
@@ -17,7 +17,7 @@ main() {
   esac
   program=nytem
   file="$program-$name.tar.gz"
-  from="https://github.com/dangodaniel80-web/triple-m/releases/latest/download"
+  from="https://github.com/dangodaniel80-web/nytem/releases/latest/download"
   temp=$(mktemp -d)
   trap 'rm -rf "$temp"' EXIT
   cd "$temp"
