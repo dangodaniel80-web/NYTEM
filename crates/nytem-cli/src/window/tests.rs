@@ -1,5 +1,5 @@
 use super::*;
-use mynte_core::model::ChatRequest;
+use nytem_core::model::ChatRequest;
 use std::sync::mpsc;
 
 /// A model that answers from a script, so the whole window can be tried without a key.
@@ -11,7 +11,7 @@ impl ModelClient for Script {
     }
     fn complete(&self, _: &ChatRequest) -> Result<String, CoreError> {
         // Slow enough to watch when `try_it` is run by hand.
-        if std::env::var_os("MYNTE_DEMO").is_some() {
+        if std::env::var_os("NYTEM_DEMO").is_some() {
             std::thread::sleep(Duration::from_millis(400));
         }
         Ok(self.0.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -405,11 +405,11 @@ fn leaving_the_page_during_an_undo_does_not_lock_the_window() {
 }
 
 /// Not a check: opens the window with a scripted model so the page can be looked at.
-/// MYNTE_DEMO=<folder> cargo test -p mynte-cli try_it -- --ignored --nocapture
+/// NYTEM_DEMO=<folder> cargo test -p nytem-cli try_it -- --ignored --nocapture
 #[test]
 #[ignore]
 fn try_it() {
-    let folder = PathBuf::from(std::env::var_os("MYNTE_DEMO").unwrap());
+    let folder = PathBuf::from(std::env::var_os("NYTEM_DEMO").unwrap());
     let replies: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(folder.join("replies.json")).unwrap())
             .unwrap();
@@ -422,13 +422,13 @@ fn try_it() {
 fn a_paid_model_is_not_chosen_without_a_clear_yes() {
     let window = Window::open(None, &[]);
     let key = window.enter();
-    let headers = [("X-Mynte-Key", key.as_str())];
+    let headers = [("X-Nytem-Key", key.as_str())];
     let choose = |body: Value| window.post("/api/model", &headers, body);
     let (status, body) = choose(json!({ "model": "qwen", "key": "k" }));
     assert_eq!(status, 400);
     assert!(body.to_string().contains("tick the box"), "{body}");
     assert_eq!(choose(json!({ "model": "other", "key": "k" })).0, 400);
     // A line break would add a setting of its own to the file.
-    let two = json!({ "model": "groq", "key": "k\nMYNTE_PROVIDER=qwen" });
+    let two = json!({ "model": "groq", "key": "k\nNYTEM_PROVIDER=qwen" });
     assert_eq!(choose(two).0, 400);
 }

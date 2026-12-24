@@ -1,4 +1,4 @@
-# Installs mynte for the terminal with one line, in PowerShell on Windows:
+# Installs nytem for the terminal with one line, in PowerShell on Windows:
 #   irm https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.ps1 | iex
 # It downloads the latest release, checks that it arrived whole, and runs the installer inside it.
 # No admin, no icon. Read it first: it is short.
@@ -7,10 +7,10 @@
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $program = 'mynte'
-    $file = 'mynte-windows-x64.zip'
+    $program = 'nytem'
+    $file = 'nytem-windows-x64.zip'
     $from = 'https://github.com/dangodaniel80-web/triple-m/releases/latest/download'
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ('mynte-' + [Guid]::NewGuid())
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('nytem-' + [Guid]::NewGuid())
     New-Item -ItemType Directory -Path $temp | Out-Null
     try {
         $zip = Join-Path $temp $file
@@ -19,7 +19,7 @@
             try {
                 Invoke-WebRequest -UseBasicParsing "$from/$file" -OutFile $zip
             } catch {
-                # Mynte was called Triple M up to version 0.3.6, and so were its files.
+                # Nytem was called Triple M up to version 0.3.6, and so were its files.
                 $program = 'triple-m'
                 $file = 'triple-m-windows-x64.zip'
                 Write-Host "Trying $file"

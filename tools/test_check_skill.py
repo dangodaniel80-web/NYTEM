@@ -107,7 +107,7 @@ class CheckSkillTests(unittest.TestCase):
         self.assertIn("repo-layout", self.rules())
 
     def test_plugin_folder_is_not_allowed(self):
-        # mynte is a program, not a plugin, so a plugin folder fails the layout check.
+        # nytem is a program, not a plugin, so a plugin folder fails the layout check.
         (self.root / ".claude-plugin").mkdir()
         (self.root / ".claude-plugin" / "plugin.json").write_text("{}", encoding="utf-8")
         self.assertIn("repo-layout", self.rules())

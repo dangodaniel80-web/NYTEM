@@ -1,4 +1,4 @@
-//! Command-line program for mynte.
+//! Command-line program for nytem.
 
 mod chat;
 mod last;
@@ -11,34 +11,34 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use mynte_core::agent::{
+use nytem_core::agent::{
     default_change_steps, AgentConfig, AgentEvent, DEFAULT_GOAL, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
     MAX_CHANGE_STEPS,
 };
-use mynte_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
-use mynte_core::deps::{self, HttpRegistry, RECENT_DAYS};
-use mynte_core::proof::{run_proven, ProvenOutcome};
-use mynte_core::rules::{self, RULES_FILE};
-use mynte_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
+use nytem_core::checks::{self, CheckStatus, CHECKS_FILE, DEFAULT_CHECK_TIMEOUT};
+use nytem_core::deps::{self, HttpRegistry, RECENT_DAYS};
+use nytem_core::proof::{run_proven, ProvenOutcome};
+use nytem_core::rules::{self, RULES_FILE};
+use nytem_core::snapshot::{self, DEFAULT_LIMIT_BYTES};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mynte_core::services::{service, DAILY_TOKENS, USAGE_FILE};
-use mynte_core::{
+use nytem_core::services::{service, DAILY_TOKENS, USAGE_FILE};
+use nytem_core::{
     builtin_registry, check_dependencies, client_from_settings, run_plan_blocking, Backlog,
     Capability, ChangeExplain, DiffReview, Limits, Outcome, Registry, RulesReview, Step,
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "mynte",
+    name = "nytem",
     version,
     about = "An AI agent that solves everyday developer problems."
 )]
 struct Cli {
-    /// Offline mode: no cloud model is used and no package registry is asked, so mynte itself
+    /// Offline mode: no cloud model is used and no package registry is asked, so nytem itself
     /// sends nothing out. Only the offline checks work (rules, snapshots, restore, checks).
-    /// Same as setting MYNTE_LOCAL_ONLY=1.
+    /// Same as setting NYTEM_LOCAL_ONLY=1.
     #[arg(long, global = true)]
     local_only: bool,
 
@@ -47,11 +47,11 @@ struct Cli {
     command: Option<Command>,
 }
 
-/// The first line of each comment is what `mynte --help` lists, so it is short. The rest is
-/// shown by `mynte COMMAND --help`.
+/// The first line of each comment is what `nytem --help` lists, so it is short. The rest is
+/// shown by `nytem COMMAND --help`.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Open the chat screen (the same as plain `mynte`)
+    /// Open the chat screen (the same as plain `nytem`)
     ///
     /// Type a goal and watch the agent work on it. Type /help there for its commands.
     Chat {
@@ -60,7 +60,7 @@ enum Command {
         root: PathBuf,
     },
 
-    /// Give the agent one job, such as: mynte do "fix the failing test"
+    /// Give the agent one job, such as: nytem do "fix the failing test"
     ///
     /// A model decides step by step which tool to use, then writes a report. By default it is
     /// autonomous: it can edit, delete, run commands and install without asking. A snapshot is
@@ -132,7 +132,7 @@ enum Command {
     /// shown while you type the key.
     Setup,
 
-    /// List the AI models, or switch: mynte model local
+    /// List the AI models, or switch: nytem model local
     Model {
         /// groq, qwen, deepseek, nvidia or local. Leave it out to see the list.
         name: Option<String>,
@@ -143,7 +143,7 @@ enum Command {
     /// Checks the key, the model, and the tools your own projects may need.
     Doctor,
 
-    /// Open Mynte in your browser, with buttons instead of commands
+    /// Open Nytem in your browser, with buttons instead of commands
     ///
     /// The same agent. It runs on this computer only, and asks before each change.
     Window {
@@ -229,9 +229,9 @@ enum Command {
     /// Go back to a saved copy (shows it first; --yes does it)
     ///
     /// This also overwrites changes you made yourself since then. To put back only what the agent
-    /// did, use `mynte undo`.
+    /// did, use `nytem undo`.
     Restore {
-        /// Snapshot id, from `mynte snapshots`.
+        /// Snapshot id, from `nytem snapshots`.
         id: String,
         /// Folder to restore into.
         #[arg(long, default_value = ".")]
@@ -241,7 +241,7 @@ enum Command {
         yes: bool,
     },
 
-    /// Let your editor's AI use mynte (your editor starts this)
+    /// Let your editor's AI use nytem (your editor starts this)
     ///
     /// An MCP server on standard input and output. Its tools cannot edit or delete project files or
     /// run project commands. Do not type into it.
@@ -272,7 +272,7 @@ enum Command {
 /// settings that people saved then still work.
 fn setting_name(name: &str) -> String {
     match name.strip_prefix("TRIPLE_M_") {
-        Some(rest) => format!("MYNTE_{rest}"),
+        Some(rest) => format!("NYTEM_{rest}"),
         None => name.to_string(),
     }
 }
@@ -309,7 +309,7 @@ fn main() -> Result<()> {
         std::env::set_var(USAGE_FILE, path.with_file_name("tokens-today.json"));
     }
     load_project_env(Path::new(".env"));
-    // Then the key saved by `mynte setup`. Real environment variables and the project .env
+    // Then the key saved by `nytem setup`. Real environment variables and the project .env
     // come first: a variable that is already set stays as it is.
     let saved = setup::config_path().and_then(|path| dotenvy::from_path_iter(path).ok());
     for (name, value) in saved.into_iter().flatten().flatten() {
@@ -321,7 +321,7 @@ fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
     if cli.local_only {
-        std::env::set_var("MYNTE_LOCAL_ONLY", "1");
+        std::env::set_var("NYTEM_LOCAL_ONLY", "1");
     }
     let command = cli.command.unwrap_or(Command::Chat {
         root: PathBuf::from("."),
@@ -331,7 +331,7 @@ fn main() -> Result<()> {
         Command::Window { root, no_open } => window::run(root, !no_open),
         Command::Mcp { root } => run_mcp(root),
         Command::Setup => setup::run_setup(),
-        Command::Model { name } => setup::choose_model(name.as_deref(), "mynte ").map(|_| ()),
+        Command::Model { name } => setup::choose_model(name.as_deref(), "nytem ").map(|_| ()),
         Command::Changes { root } => last::show(&root),
         Command::Undo { root, yes } => last::command(&root, true, yes),
         Command::Redo { root, yes } => last::command(&root, false, yes),
@@ -372,7 +372,7 @@ fn main() -> Result<()> {
     }
 }
 
-const PROVIDER: &str = "MYNTE_PROVIDER";
+const PROVIDER: &str = "NYTEM_PROVIDER";
 
 /// Said instead of cutting a job short without a word.
 pub(crate) const TOO_LONG: &str = "That job is too long: write it in up to 2,000 letters. You can put the details in a file in the project and name that file.";
@@ -383,27 +383,27 @@ fn project_may_set(name: &str, value: &str) -> bool {
     is_own_setting(name)
         && !(name == PROVIDER && service(value).is_some())
         && ![
-            "MYNTE_LOCAL_MODEL",
-            "MYNTE_LOCAL_PORT",
-            mynte_core::sandbox::SETTING,
+            "NYTEM_LOCAL_MODEL",
+            "NYTEM_LOCAL_PORT",
+            nytem_core::sandbox::SETTING,
             DAILY_TOKENS,
             USAGE_FILE,
         ]
         .contains(&name)
 }
 
-/// Whether a project's `.env` may set this variable. Only mynte's own settings: the file
+/// Whether a project's `.env` may set this variable. Only nytem's own settings: the file
 /// belongs to the project, which you may have only just downloaded. Taking everything from it
 /// would let it set `HTTPS_PROXY` and `SSL_CERT_FILE` and so read your key on its way out, and
 /// would hand the project's own secrets to every command the agent runs.
 fn is_own_setting(name: &str) -> bool {
-    ["MYNTE_", "GROQ_", "GEMINI_"]
+    ["NYTEM_", "GROQ_", "GEMINI_"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
         || name == "RUST_LOG"
 }
 
-/// Reads mynte's settings from a project's `.env`. A variable that is already set wins.
+/// Reads nytem's settings from a project's `.env`. A variable that is already set wins.
 fn load_project_env(path: &Path) {
     let Ok(entries) = dotenvy::from_path_iter(path) else {
         return;
@@ -693,7 +693,7 @@ fn run_steps(arguments: &[String]) -> Result<()> {
     for report in &reports {
         println!("== {} ({})", report.capability, report.input);
         match &report.outcome {
-            Ok(text) => println!("{}", mynte_core::secrets::strip_controls(text)),
+            Ok(text) => println!("{}", nytem_core::secrets::strip_controls(text)),
             Err(message) => {
                 failed += 1;
                 println!("FAILED: {message}");
@@ -735,11 +735,11 @@ fn run_mcp(root: PathBuf) -> Result<()> {
         bail!("the folder {} does not exist.", root.display());
     }
     let root = root.canonicalize()?;
-    let server = mynte_core::mcp::Server::new(
+    let server = nytem_core::mcp::Server::new(
         root.clone(),
         Box::new(|| client_from_settings(|key| std::env::var(key).ok())),
     );
-    eprintln!("mynte MCP server ready for {}", root.display());
+    eprintln!("nytem MCP server ready for {}", root.display());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -810,9 +810,9 @@ fn run_agent_command(
             root.display()
         );
         println!(
-            "Before the first change, the project is copied to .mynte/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example over the network)."
+            "Before the first change, the project is copied to .nytem/snapshots so you can go back. Not copied: .env, .git and target/. A program it runs can do more than a snapshot can undo (for example over the network)."
         );
-        println!("{}", mynte_core::sandbox::status());
+        println!("{}", nytem_core::sandbox::status());
         println!(
             "The files it reads and the results of its commands are sent to {provider}, with credentials removed first. Files named .env or holding keys are never read."
         );
@@ -896,7 +896,7 @@ fn run_agent_command(
     };
 
     let mut ask_each_time = !autonomous;
-    let mut approve = |mutation: &mynte_core::actions::Mutation| -> bool {
+    let mut approve = |mutation: &nytem_core::actions::Mutation| -> bool {
         println!("  The agent wants to: {}", mutation.describe());
         if !ask_each_time {
             println!("  (autonomous: allowed)");
@@ -944,7 +944,7 @@ fn run_agent_command(
     println!("What the agent says:");
     println!(
         "{}",
-        mynte_core::secrets::strip_controls(outcome.report.trim())
+        nytem_core::secrets::strip_controls(outcome.report.trim())
     );
     println!();
     println!(
@@ -963,7 +963,7 @@ fn run_agent_command(
     }
     let put_back = receipt.as_ref().is_some_and(|r| r.put_back);
     if receipt.is_some() && !put_back {
-        println!("To see it: mynte changes. To put it back: mynte undo. Nothing outside the project can be undone.");
+        println!("To see it: nytem changes. To put it back: nytem undo. Nothing outside the project can be undone.");
     }
     if !outcome.finished {
         if let Some(note) = &outcome.note {
@@ -1029,7 +1029,7 @@ fn run_model_step(capability: Box<dyn Capability>, root: &Path, reason: &str) ->
     match &reports[0].outcome {
         Ok(text) => {
             println!();
-            println!("{}", mynte_core::secrets::strip_controls(text));
+            println!("{}", nytem_core::secrets::strip_controls(text));
             Ok(())
         }
         Err(message) => bail!("{id} failed: {message}"),
@@ -1044,9 +1044,9 @@ mod tests {
     #[test]
     fn a_project_cannot_turn_on_a_model_that_costs_money_or_moves_your_code() {
         for value in ["qwen", "DeepSeek", "NVIDIA", " local ", "ollama"] {
-            assert!(!project_may_set("MYNTE_PROVIDER", value), "{value}");
+            assert!(!project_may_set("NYTEM_PROVIDER", value), "{value}");
         }
-        assert!(project_may_set("MYNTE_PROVIDER", "groq"));
+        assert!(project_may_set("NYTEM_PROVIDER", "groq"));
         for name in [
             "QWEN_API_KEY",
             "QWEN_MODEL",
@@ -1055,7 +1055,7 @@ mod tests {
             "DEEPSEEK_MODEL",
             "NVIDIA_API_KEY",
             "NVIDIA_FAST_MODEL",
-            "MYNTE_LOCAL_PORT",
+            "NYTEM_LOCAL_PORT",
         ] {
             assert!(!project_may_set(name, "x"), "{name}");
         }
@@ -1070,8 +1070,8 @@ mod tests {
     }
 
     #[test]
-    fn a_project_env_file_sets_only_mynte_settings() {
-        for yes in ["MYNTE_PROVIDER", "GROQ_API_KEY", "GEMINI_MODEL"] {
+    fn a_project_env_file_sets_only_nytem_settings() {
+        for yes in ["NYTEM_PROVIDER", "GROQ_API_KEY", "GEMINI_MODEL"] {
             assert!(is_own_setting(yes));
         }
         for no in [

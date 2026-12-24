@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs mynte for the terminal with one line, on a Mac with an Apple chip or on Linux:
+# Installs nytem for the terminal with one line, on a Mac with an Apple chip or on Linux:
 #   curl -fsSL https://raw.githubusercontent.com/dangodaniel80-web/triple-m/main/install/get.sh | sh
 # It downloads the latest release, checks that it arrived whole, and runs the installer inside it.
 # No admin, no sudo, no icon. Read it first: it is short.
@@ -15,7 +15,7 @@ main() {
       exit 1
       ;;
   esac
-  program=mynte
+  program=nytem
   file="$program-$name.tar.gz"
   from="https://github.com/dangodaniel80-web/triple-m/releases/latest/download"
   temp=$(mktemp -d)
@@ -23,7 +23,7 @@ main() {
   cd "$temp"
   echo "Downloading $file"
   if ! curl -fsSL --proto '=https' -o "$file" "$from/$file" 2>/dev/null; then
-    # Mynte was called Triple M up to version 0.3.6, and so were its files.
+    # Nytem was called Triple M up to version 0.3.6, and so were its files.
     program=triple-m
     file="$program-$name.tar.gz"
     echo "Trying $file"
@@ -40,8 +40,8 @@ main() {
     shasum -a 256 -c "$file.sha256" >/dev/null
   fi || { echo "The download is damaged, so nothing was installed. Try again." >&2; exit 1; }
   tar xzf "$file"
-  dest="${MYNTE_INSTALL_DIR:-${TRIPLE_M_INSTALL_DIR:-$HOME/.local/bin}}"
-  export MYNTE_INSTALL_DIR="$dest" TRIPLE_M_INSTALL_DIR="$dest" MYNTE_NO_ICON=1 TRIPLE_M_NO_ICON=1
+  dest="${NYTEM_INSTALL_DIR:-${TRIPLE_M_INSTALL_DIR:-$HOME/.local/bin}}"
+  export NYTEM_INSTALL_DIR="$dest" TRIPLE_M_INSTALL_DIR="$dest" NYTEM_NO_ICON=1 TRIPLE_M_NO_ICON=1
   sh "$program/install.sh"
 }
 main

@@ -675,11 +675,11 @@ fn short(text: &str) -> String {
     crate::secrets::redact(&cut).0
 }
 
-/// Whether the local-only switch is on: set `MYNTE_LOCAL_ONLY` to 1, true, yes or on. When on,
+/// Whether the local-only switch is on: set `NYTEM_LOCAL_ONLY` to 1, true, yes or on. When on,
 /// no cloud model is used, no model address outside this computer is allowed, and package
 /// registries are not asked about dependencies.
 pub fn local_only() -> bool {
-    std::env::var("MYNTE_LOCAL_ONLY")
+    std::env::var("NYTEM_LOCAL_ONLY")
         .map(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -856,7 +856,7 @@ fn make_gemini(get: &dyn Fn(&str) -> Option<String>) -> Result<GeminiClient, Cor
 }
 
 /// Picks the model. The default is a free cloud one: Groq's free tier or Gemini's. A paid, trial
-/// or local one (see `services`) is used only when `MYNTE_PROVIDER` names it. `auto` uses Groq first and a second free model when the first is
+/// or local one (see `services`) is used only when `NYTEM_PROVIDER` names it. `auto` uses Groq first and a second free model when the first is
 /// rate-limited or keeps giving unusable replies: Gemini if it is set up, otherwise a second
 /// Groq model.
 pub fn client_from_settings(
@@ -864,7 +864,7 @@ pub fn client_from_settings(
 ) -> Result<Box<dyn ModelClient>, CoreError> {
     // A blank setting, such as one copied unchanged from .env.example, counts as not set.
     let get = |key: &str| raw(key).filter(|v| !v.trim().is_empty());
-    let local_only_on = get("MYNTE_LOCAL_ONLY")
+    let local_only_on = get("NYTEM_LOCAL_ONLY")
         .map(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -872,14 +872,14 @@ pub fn client_from_settings(
             )
         })
         .unwrap_or(false);
-    let provider = get("MYNTE_PROVIDER")
+    let provider = get("NYTEM_PROVIDER")
         .unwrap_or_else(|| "auto".to_string())
         .trim()
         .to_ascii_lowercase();
     let chosen = crate::services::service(&provider);
     if local_only_on && chosen.is_none_or(|s| s.name != "local") {
         return Err(CoreError::Setting(
-            "Local-only mode is on, so no cloud model is used and nothing is sent out. The offline checks (rules, snapshots, restore) still work. Use a model on this computer (MYNTE_PROVIDER=local), or turn local-only off (MYNTE_LOCAL_ONLY=0).".to_string(),
+            "Local-only mode is on, so no cloud model is used and nothing is sent out. The offline checks (rules, snapshots, restore) still work. Use a model on this computer (NYTEM_PROVIDER=local), or turn local-only off (NYTEM_LOCAL_ONLY=0).".to_string(),
         ));
     }
     if let Some(service) = chosen {
@@ -887,10 +887,10 @@ pub fn client_from_settings(
         return Ok(Box::new(client));
     }
     // The models run on the provider's computers, so this computer's size does not matter.
-    // MYNTE_POWER picks how strong: high (largest), balanced (default) or low (lightest).
+    // NYTEM_POWER picks how strong: high (largest), balanced (default) or low (lightest).
     // It only matters for Groq, so a wrong value is only an error when Groq is used.
     let groq_model = || -> Result<String, CoreError> {
-        let by_power = match get("MYNTE_POWER")
+        let by_power = match get("NYTEM_POWER")
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
@@ -899,7 +899,7 @@ pub fn client_from_settings(
             Some("balanced" | "normal") | None => DEFAULT_GROQ_MODEL,
             Some(other) => {
                 return Err(CoreError::Setting(format!(
-                    "MYNTE_POWER '{other}' is not known: use high, balanced or low"
+                    "NYTEM_POWER '{other}' is not known: use high, balanced or low"
                 )))
             }
         };
@@ -961,10 +961,10 @@ pub fn client_from_settings(
         }
         "gemini" => Ok(Box::new(make_gemini(&get)?)),
         "anthropic" => Err(CoreError::Setting(
-            "Anthropic is disabled in this build. Use MYNTE_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
+            "Anthropic is disabled in this build. Use NYTEM_PROVIDER=auto, groq, gemini, qwen, deepseek, nvidia or local.".to_string(),
         )),
         other => Err(CoreError::Setting(format!(
-            "MYNTE_PROVIDER '{other}' is not known: use auto, groq, gemini, qwen, deepseek, nvidia or local"
+            "NYTEM_PROVIDER '{other}' is not known: use auto, groq, gemini, qwen, deepseek, nvidia or local"
         ))),
     }
 }
@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn gemini_needs_a_key_and_a_model_name() {
         let ok = client_from_settings(settings_from(HashMap::from([
-            ("MYNTE_PROVIDER", "gemini"),
+            ("NYTEM_PROVIDER", "gemini"),
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "some-model"),
         ])))
@@ -1035,7 +1035,7 @@ mod tests {
         assert_eq!(ok.provider(), "gemini");
         for missing in ["GEMINI_API_KEY", "GEMINI_MODEL"] {
             let mut map = HashMap::from([
-                ("MYNTE_PROVIDER", "gemini"),
+                ("NYTEM_PROVIDER", "gemini"),
                 ("GEMINI_API_KEY", "k"),
                 ("GEMINI_MODEL", "m"),
             ]);
@@ -1057,13 +1057,13 @@ mod tests {
     #[test]
     fn groq_is_chosen_with_a_key_and_needs_one() {
         let with_key = client_from_settings(settings_from(HashMap::from([
-            ("MYNTE_PROVIDER", "groq"),
+            ("NYTEM_PROVIDER", "groq"),
             ("GROQ_API_KEY", "test-key"),
         ])))
         .unwrap();
         assert_eq!(with_key.provider(), "groq");
         let without =
-            client_from_settings(settings_from(HashMap::from([("MYNTE_PROVIDER", "groq")])));
+            client_from_settings(settings_from(HashMap::from([("NYTEM_PROVIDER", "groq")])));
         assert!(matches!(without, Err(CoreError::Setting(ref m)) if m.contains("GROQ_API_KEY")));
     }
 
@@ -1084,7 +1084,7 @@ mod tests {
     #[test]
     fn anthropic_is_refused_even_with_a_key() {
         let refused = client_from_settings(settings_from(HashMap::from([
-            ("MYNTE_PROVIDER", "anthropic"),
+            ("NYTEM_PROVIDER", "anthropic"),
             ("ANTHROPIC_API_KEY", "some-key"),
         ])));
         assert!(matches!(refused, Err(CoreError::Setting(ref m)) if m.contains("disabled")));
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn unknown_provider_is_refused() {
         let err =
-            client_from_settings(settings_from(HashMap::from([("MYNTE_PROVIDER", "openai")])));
+            client_from_settings(settings_from(HashMap::from([("NYTEM_PROVIDER", "openai")])));
         assert!(matches!(err, Err(CoreError::Setting(ref m)) if m.contains("not known")));
     }
 
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[test]
     fn blank_settings_count_as_unset() {
-        let err = client_from_settings(env(&[("GROQ_API_KEY", ""), ("MYNTE_PROVIDER", "")]))
+        let err = client_from_settings(env(&[("GROQ_API_KEY", ""), ("NYTEM_PROVIDER", "")]))
             .err()
             .unwrap();
         assert!(err.to_string().contains("GROQ_API_KEY"), "{err}");
@@ -1133,7 +1133,7 @@ mod tests {
         assert!(client_from_settings(env(&keys)).is_err());
         for name in ["qwen", "deepseek", "nvidia", "local"] {
             let mut settings = keys.to_vec();
-            settings.push(("MYNTE_PROVIDER", name));
+            settings.push(("NYTEM_PROVIDER", name));
             assert_eq!(
                 client_from_settings(env(&settings)).unwrap().provider(),
                 name
@@ -1147,7 +1147,7 @@ mod tests {
             ("local", true),
         ] {
             let mut settings = keys.to_vec();
-            settings.extend([("MYNTE_PROVIDER", name), ("MYNTE_LOCAL_ONLY", "1")]);
+            settings.extend([("NYTEM_PROVIDER", name), ("NYTEM_LOCAL_ONLY", "1")]);
             assert_eq!(
                 client_from_settings(env(&settings)).is_ok(),
                 allowed,
@@ -1160,8 +1160,8 @@ mod tests {
     fn local_only_uses_no_model_at_all() {
         for provider in ["auto", "groq", "gemini"] {
             let err = client_from_settings(env(&[
-                ("MYNTE_LOCAL_ONLY", "1"),
-                ("MYNTE_PROVIDER", provider),
+                ("NYTEM_LOCAL_ONLY", "1"),
+                ("NYTEM_PROVIDER", provider),
                 ("GROQ_API_KEY", "k"),
             ]))
             .err()
@@ -1188,7 +1188,7 @@ mod tests {
     #[test]
     fn a_single_chosen_provider_has_nothing_to_escalate_to() {
         let client =
-            client_from_settings(env(&[("MYNTE_PROVIDER", "groq"), ("GROQ_API_KEY", "k")]))
+            client_from_settings(env(&[("NYTEM_PROVIDER", "groq"), ("GROQ_API_KEY", "k")]))
                 .unwrap();
         assert!(!client.escalate());
     }
@@ -1198,8 +1198,8 @@ mod tests {
         let model_for = |power: &'static str| {
             let c = client_from_settings(env(&[
                 ("GROQ_API_KEY", "k"),
-                ("MYNTE_PROVIDER", "groq"),
-                ("MYNTE_POWER", power),
+                ("NYTEM_PROVIDER", "groq"),
+                ("NYTEM_POWER", power),
             ]))
             .unwrap();
             c.model_name().to_string()
@@ -1207,7 +1207,7 @@ mod tests {
         assert_eq!(model_for("high"), BACKUP_GROQ_MODEL);
         assert_eq!(model_for("low"), LIGHT_GROQ_MODEL);
         assert_eq!(model_for("balanced"), DEFAULT_GROQ_MODEL);
-        let err = client_from_settings(env(&[("GROQ_API_KEY", "k"), ("MYNTE_POWER", "huge")]))
+        let err = client_from_settings(env(&[("GROQ_API_KEY", "k"), ("NYTEM_POWER", "huge")]))
             .err()
             .unwrap();
         assert!(err.to_string().contains("high, balanced or low"), "{err}");
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn a_gemini_client_reports_its_model_name() {
         let c = client_from_settings(env(&[
-            ("MYNTE_PROVIDER", "gemini"),
+            ("NYTEM_PROVIDER", "gemini"),
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "some-model"),
         ]))
@@ -1337,10 +1337,10 @@ mod tests {
     #[test]
     fn a_wrong_power_level_does_not_break_gemini() {
         let c = client_from_settings(env(&[
-            ("MYNTE_PROVIDER", "gemini"),
+            ("NYTEM_PROVIDER", "gemini"),
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
-            ("MYNTE_POWER", "huge"),
+            ("NYTEM_POWER", "huge"),
         ]));
         assert!(c.is_ok());
     }
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn gemini_trims_whitespace_in_settings() {
         let c = client_from_settings(env(&[
-            ("MYNTE_PROVIDER", "gemini"),
+            ("NYTEM_PROVIDER", "gemini"),
             ("GEMINI_API_KEY", "  k  "),
             ("GEMINI_MODEL", "  gemini-3.5-flash-lite  "),
         ]))
@@ -1573,7 +1573,7 @@ mod tests {
     #[test]
     fn groq_trims_whitespace_in_settings() {
         let c = client_from_settings(env(&[
-            ("MYNTE_PROVIDER", "groq"),
+            ("NYTEM_PROVIDER", "groq"),
             ("GROQ_API_KEY", "  gsk_key  "),
             ("GROQ_MODEL", "  openai/gpt-oss-120b  "),
         ]))
@@ -1654,17 +1654,17 @@ mod tests {
         };
         let big = Some(BACKUP_GROQ_MODEL.to_string());
         assert_eq!(planner(&[]), big);
-        assert_eq!(planner(&[("MYNTE_PROVIDER", "groq")]), big);
+        assert_eq!(planner(&[("NYTEM_PROVIDER", "groq")]), big);
         // A plan never goes to Google just because a Gemini key is there.
         let gemini = [("GEMINI_API_KEY", "g"), ("GEMINI_MODEL", "m")];
         assert_eq!(planner(&gemini), big);
         for chosen in [
             ("GROQ_MODEL", DEFAULT_GROQ_MODEL),
-            ("MYNTE_POWER", "high"),
-            ("MYNTE_POWER", "low"),
+            ("NYTEM_POWER", "high"),
+            ("NYTEM_POWER", "low"),
         ] {
             assert_eq!(planner(&[chosen]), None, "{chosen:?}");
-            assert_eq!(planner(&[("MYNTE_PROVIDER", "groq"), chosen]), None);
+            assert_eq!(planner(&[("NYTEM_PROVIDER", "groq"), chosen]), None);
         }
     }
 

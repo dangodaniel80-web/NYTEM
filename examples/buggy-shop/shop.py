@@ -1,5 +1,5 @@
-"""A tiny shop calculator. It has deliberate bugs for mynte to find."""
-import pyfiglet  # not installed: mynte should install it
+"""A tiny shop calculator. It has deliberate bugs for nytem to find."""
+import pyfiglet  # not installed: nytem should install it
 
 
 def total(prices):

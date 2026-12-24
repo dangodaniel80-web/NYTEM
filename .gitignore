@@ -6,5 +6,5 @@ dist/
 *.zip.sha256
 target/
 .env
-.mynte/
+.nytem/
 .triple-m/

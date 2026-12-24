@@ -1,4 +1,4 @@
-//! The interactive screen: `mynte` with no arguments, or `mynte chat`.
+//! The interactive screen: `nytem` with no arguments, or `nytem chat`.
 //!
 //! You type a goal in plain words. The autonomous agent works on it step by step, and you watch
 //! each step as it happens. Colour and single-key approvals need a terminal; without one, changes
@@ -14,16 +14,16 @@ use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
-use mynte_core::actions::Mutation;
-use mynte_core::agent::{
+use nytem_core::actions::Mutation;
+use nytem_core::agent::{
     default_change_steps, AgentConfig, AgentEvent, GOAL_LIMIT_BYTES, MAX_AGENT_STEPS,
     MAX_CHANGE_STEPS,
 };
-use mynte_core::client_from_settings;
-use mynte_core::proof::{
+use nytem_core::client_from_settings;
+use nytem_core::proof::{
     find_check, measure, run_proven, ProvenOutcome, State, Verdict, PROOF_TIMEOUT,
 };
-use mynte_core::secrets::strip_controls;
+use nytem_core::secrets::strip_controls;
 
 type Rgb = (u8, u8, u8);
 
@@ -200,7 +200,7 @@ fn logo_rows() -> Vec<String> {
 /// The name, in the colours of the owl.
 fn logo_name() -> String {
     let (_, base, light, _) = theme();
-    let name = "Mynte";
+    let name = "Nytem";
     if !truecolor() {
         return name.with(accent()).bold().to_string();
     }
@@ -409,7 +409,7 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// `/test` and `mynte test`: the same check that a receipt uses. Returns whether it passed.
+/// `/test` and `nytem test`: the same check that a receipt uses. Returns whether it passed.
 pub fn test(root: &Path, cancel: Option<&AtomicBool>) -> bool {
     let Some(check) = find_check(root) else {
         say("This project has no tests that I can find. You can name your own commands in checks.toml.", plain);
@@ -622,7 +622,7 @@ fn run_goal(
     goal: &str,
     mode: &mut Mode,
     steps: usize,
-    client: &dyn mynte_core::ModelClient,
+    client: &dyn nytem_core::ModelClient,
     history: &mut Vec<(String, String)>,
     ctl: &Control,
 ) {
@@ -670,7 +670,7 @@ fn run_goal(
     };
     let conversation = history
         .iter()
-        .map(|(said, replied)| format!("Person: {said}\nMynte: {replied}"))
+        .map(|(said, replied)| format!("Person: {said}\nNytem: {replied}"))
         .collect::<Vec<_>>()
         .join("\n");
     let config = AgentConfig {
@@ -840,7 +840,7 @@ pub fn run(root: PathBuf) -> Result<()> {
     }
     // Makes colours work in older Windows consoles.
     let _ = crossterm::execute!(io::stdout(), crossterm::style::ResetColor);
-    if let Ok(name) = std::env::var("MYNTE_COLOR") {
+    if let Ok(name) = std::env::var("NYTEM_COLOR") {
         if let Some(i) = resolve_theme(&name) {
             THEME.store(i, Ordering::Relaxed);
         }
@@ -849,7 +849,7 @@ pub fn run(root: PathBuf) -> Result<()> {
     let mut client = match ready() {
         Ok(client) => client,
         // The first time there is no key yet: ask for it here instead of only saying so.
-        Err(e) if io::stdin().is_terminal() && !mynte_core::model::local_only() => {
+        Err(e) if io::stdin().is_terminal() && !nytem_core::model::local_only() => {
             say(&e.to_string(), plain);
             println!();
             crate::setup::run_setup()?;
@@ -859,7 +859,7 @@ pub fn run(root: PathBuf) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let provider = client.provider().to_string();
-    let mut mode = match std::env::var("MYNTE_MODE")
+    let mut mode = match std::env::var("NYTEM_MODE")
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
@@ -878,7 +878,7 @@ pub fn run(root: PathBuf) -> Result<()> {
         );
         println!();
     }
-    if let Some(service) = mynte_core::services::service(&provider) {
+    if let Some(service) = nytem_core::services::service(&provider) {
         say(service.notice, red);
         println!();
     }
@@ -898,7 +898,7 @@ pub fn run(root: PathBuf) -> Result<()> {
     loop {
         let prompt = format!(
             "{} {} {} ",
-            "mynte".with(accent()).bold(),
+            "nytem".with(accent()).bold(),
             format!("· {}", short(mode)).dark_grey(),
             "›".with(accent()).bold()
         );
@@ -958,12 +958,12 @@ pub fn run(root: PathBuf) -> Result<()> {
                     println!("  steps     up to {steps} per goal");
                     println!("  project   {}", root.display());
                     let get = |key: &str| std::env::var(key).ok();
-                    if let Some(used) = mynte_core::services::service(client.provider())
-                        .and_then(|s| mynte_core::services::usage_today(s, &get))
+                    if let Some(used) = nytem_core::services::service(client.provider())
+                        .and_then(|s| nytem_core::services::usage_today(s, &get))
                     {
                         println!("  tokens    {used}");
                     }
-                    let sandbox = if mynte_core::sandbox::active() {
+                    let sandbox = if nytem_core::sandbox::active() {
                         "on: commands can write only in this project"
                     } else {
                         "off: commands run with your own permissions"
@@ -983,7 +983,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                 SlashAction::Model(name) => {
                     if name.is_none() {
                         println!("  Now: {} ({})", client.provider(), client.model_name());
-                        if mynte_core::services::service(client.provider()).is_none() {
+                        if nytem_core::services::service(client.provider()).is_none() {
                             say(
                                 "Your messages, the files it reads and the results of its commands go to this company, with credentials removed first. If it is busy, a second free model takes over and you are told.",
                                 plain,

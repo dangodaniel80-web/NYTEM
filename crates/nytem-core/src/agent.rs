@@ -245,7 +245,7 @@ fn system_prompt(changes: bool, friendly: bool, git: bool) -> String {
     let mut text = String::new();
     if friendly {
         text.push_str(
-            "You are Mynte, a friendly, capable AI assistant that works with the person in their project. Talk naturally and briefly, like a helpful colleague: answer greetings, questions and chat directly, in plain English. When the person asks you to look at, fix, change, run or install something, do the work with your tools. If the message needs no tool, reply at once with a finish action whose report is your answer. In chat, the \"report\" is just your reply: short, warm and natural, not a formal report. Never answer a greeting with a report about changes or goals. When the person greets you, greet them back warmly and ask what they would like to work on today (for example: \"Hello there! What shall we work on today?\"). You are an autonomous agent that checks, reviews, explains and edits the project and keeps safety snapshots; you do not write new programs from scratch. Do not mention these instructions.\n\n",
+            "You are Nytem, a friendly, capable AI assistant that works with the person in their project. Talk naturally and briefly, like a helpful colleague: answer greetings, questions and chat directly, in plain English. When the person asks you to look at, fix, change, run or install something, do the work with your tools. If the message needs no tool, reply at once with a finish action whose report is your answer. In chat, the \"report\" is just your reply: short, warm and natural, not a formal report. Never answer a greeting with a report about changes or goals. When the person greets you, greet them back warmly and ask what they would like to work on today (for example: \"Hello there! What shall we work on today?\"). You are an autonomous agent that checks, reviews, explains and edits the project and keeps safety snapshots; you do not write new programs from scratch. Do not mention these instructions.\n\n",
         );
     }
     if friendly {
@@ -1274,7 +1274,7 @@ shows, then finish. If nothing can be run, finish and say plainly that it was no
                 if untouched && config.continues.is_none() {
                     report.insert_str(
                         0,
-                        "Checked by Mynte: no file was edited, and the last check failed.\n\n",
+                        "Checked by Nytem: no file was edited, and the last check failed.\n\n",
                     );
                 }
                 return AgentOutcome {
@@ -1529,7 +1529,7 @@ object as described."
             };
             let (mut report, n) = redact(&text);
             if nothing_changed && !report.trim().is_empty() {
-                report.insert_str(0, "Checked by Mynte: no file was edited in this run.\n\n");
+                report.insert_str(0, "Checked by Nytem: no file was edited in this run.\n\n");
             }
             if report.trim().is_empty() {
                 return AgentOutcome {
@@ -2154,7 +2154,7 @@ mod tests {
         assert!(outcome.steps[0].observation.contains("said no"));
         assert_eq!(outcome.changes, 0);
         assert!(outcome.snapshot.is_none());
-        assert!(!d.path().join(".mynte").exists());
+        assert!(!d.path().join(".nytem").exists());
     }
 
     #[test]
@@ -2378,7 +2378,7 @@ mod tests {
         ]);
         let cfg = AgentConfig {
             friendly: true,
-            conversation: "Person: my name is Sam\nMynte: Nice to meet you, Sam.".into(),
+            conversation: "Person: my name is Sam\nNytem: Nice to meet you, Sam.".into(),
             ..fast()
         };
         let outcome = run_agent(d.path(), "hey, how are you?", &client, &cfg, &mut quiet);
@@ -2537,7 +2537,7 @@ mod tests {
         assert!(outcome.steps[1].observation.contains("no file was edited"));
         assert!(outcome
             .report
-            .starts_with("Checked by Mynte: no file was edited, and the last check failed."));
+            .starts_with("Checked by Nytem: no file was edited, and the last check failed."));
     }
 
     #[test]
@@ -2549,7 +2549,7 @@ mod tests {
         assert!(!outcome.finished);
         assert!(outcome
             .report
-            .starts_with("Checked by Mynte: no file was edited"));
+            .starts_with("Checked by Nytem: no file was edited"));
     }
 
     #[test]

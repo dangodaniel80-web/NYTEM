@@ -833,47 +833,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mynte-cli"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "crossterm",
- "ctrlc",
- "dotenvy",
- "getrandom 0.4.4",
- "mynte-core",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "ureq",
-]
-
-[[package]]
-name = "mynte-core"
-version = "0.3.6"
-dependencies = [
- "async-trait",
- "chrono",
- "landlock",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "ureq",
-]
-
-[[package]]
 name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -901,6 +860,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "nytem-cli"
+version = "0.3.6"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "crossterm",
+ "ctrlc",
+ "dotenvy",
+ "getrandom 0.4.4",
+ "nytem-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
+name = "nytem-core"
+version = "0.3.6"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "landlock",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]

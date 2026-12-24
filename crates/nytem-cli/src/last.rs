@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use crossterm::style::Stylize;
-use mynte_core::proof::{self, Receipt};
-use mynte_core::secrets::strip_controls;
-use mynte_core::snapshot;
+use nytem_core::proof::{self, Receipt};
+use nytem_core::secrets::strip_controls;
+use nytem_core::snapshot;
 use serde::{Deserialize, Serialize};
 
 const SHOWN_LINES: usize = 60;
@@ -71,7 +71,7 @@ fn last(root: &Path) -> Result<Receipt> {
 }
 
 /// Puts the last run's files back (`back`), or brings the agent's version back again. `call` is
-/// how a command is written here: `/` on the chat screen, `mynte ` elsewhere.
+/// how a command is written here: `/` on the chat screen, `nytem ` elsewhere.
 pub fn step(root: &Path, back: bool, call: &str, sure: impl FnOnce() -> bool) -> Result<()> {
     let mut receipt = last(root)?;
     if receipt.undone == back {
@@ -117,7 +117,7 @@ pub fn command(root: &Path, back: bool, yes: bool) -> Result<()> {
     if !yes && !std::io::stdin().is_terminal() {
         bail!("There is no keyboard to ask on. Add --yes to do it.");
     }
-    step(root, back, "mynte ", || {
+    step(root, back, "nytem ", || {
         yes || {
             print!("  Go on? [y] yes   [n] no  ");
             let _ = std::io::stdout().flush();
@@ -215,7 +215,7 @@ fn diff(before: &str, after: &str) -> Vec<(char, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mynte_core::proof::Verdict;
+    use nytem_core::proof::Verdict;
 
     #[test]
     fn a_receipt_is_kept_outside_the_project_and_only_for_that_project() {

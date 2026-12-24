@@ -2,7 +2,7 @@
 // Everything shown here is put in as plain text, never as HTML: file contents and the AI's words
 // are not to be trusted.
 const $ = (id) => document.getElementById(id);
-const STORE = "mynte-key";
+const STORE = "nytem-key";
 const VERDICTS = {
   proven_fixed: ["Proven fixed", "good"],
   still_working: ["Still working", "good"],
@@ -59,7 +59,7 @@ function alertUser(text) {
 }
 
 async function call(path, body) {
-  const options = { headers: { "X-Mynte-Key": key } };
+  const options = { headers: { "X-Nytem-Key": key } };
   if (body !== undefined) {
     options.method = "POST";
     options.headers["Content-Type"] = "application/json";
@@ -70,7 +70,7 @@ async function call(path, body) {
     response = await fetch(path, options);
   } catch {
     gone = true;
-    throw new Error("Mynte has stopped. Open it again from its icon to go on.");
+    throw new Error("Nytem has stopped. Open it again from its icon to go on.");
   }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) gone = true;
@@ -172,7 +172,7 @@ function drawModelForm() {
   const service = last.services.find((s) => s.name === name);
   $("model-note").textContent = service
     ? service.notice
-    : "Free. The files Mynte reads for you are sent to Groq.";
+    : "Free. The files Nytem reads for you are sent to Groq.";
   $("steps").replaceChildren(
     ...HOW[name].map(([before, link, after]) => {
       const item = make("li", before);

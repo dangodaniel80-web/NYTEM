@@ -1,4 +1,4 @@
-//! First-run setup and the health check: `mynte setup` and `mynte doctor`.
+//! First-run setup and the health check: `nytem setup` and `nytem doctor`.
 //!
 //! The key is typed with nothing shown on screen, checked with Groq, and saved in a file in your
 //! own user folder (not in a project, so it cannot be committed by accident). It is never printed.
@@ -10,13 +10,13 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
-use mynte_core::model::local_only;
-use mynte_core::services::{choices, model_settings, service, Service, ServiceClient, SERVICES};
+use nytem_core::model::local_only;
+use nytem_core::services::{choices, model_settings, service, Service, ServiceClient, SERVICES};
 
 use crate::pick::{pick, Item};
 
-/// Where the saved settings live: `%APPDATA%\mynte\config.env` on Windows, otherwise
-/// `$XDG_CONFIG_HOME/mynte/config.env` or `~/.config/mynte/config.env`.
+/// Where the saved settings live: `%APPDATA%\nytem\config.env` on Windows, otherwise
+/// `$XDG_CONFIG_HOME/nytem/config.env` or `~/.config/nytem/config.env`.
 ///
 /// Settings saved before the program was renamed stay where they are, in `triple-m`, so a key is
 /// never in two places.
@@ -36,7 +36,7 @@ fn config_path_from(
         PathBuf::from(get("HOME")?).join(".config")
     };
     let (new, old) = (
-        base.join("mynte").join("config.env"),
+        base.join("nytem").join("config.env"),
         base.join("triple-m").join("config.env"),
     );
     Some(if !exists(&new) && exists(&old) {
@@ -163,7 +163,7 @@ pub fn check_and_save(
     model: &[Change],
 ) -> Result<Vec<Change>, String> {
     let provider = service.map_or("auto", |s| s.name).to_string();
-    let mut settings = vec![("MYNTE_PROVIDER", Some(provider))];
+    let mut settings = vec![("NYTEM_PROVIDER", Some(provider))];
     if let (Some(name), Some(key)) = (key_setting(service), key) {
         settings.push((name, Some(key.to_string())));
     }
@@ -179,7 +179,7 @@ pub fn check_and_save(
         None => {
             let model = model.iter().find(|(name, _)| *name == "GROQ_MODEL");
             let model = model.and_then(|(_, value)| value.as_deref());
-            mynte_core::model::check_groq(key.unwrap_or_default(), model)?
+            nytem_core::model::check_groq(key.unwrap_or_default(), model)?
         }
     }
     let path = config_path().ok_or("Your settings folder was not found.")?;
@@ -193,7 +193,7 @@ pub fn key_setting(service: Option<&'static Service>) -> Option<&'static str> {
 
 /// The service in use now, by the name in the list.
 fn service_now() -> String {
-    let name = std::env::var("MYNTE_PROVIDER").unwrap_or_default();
+    let name = std::env::var("NYTEM_PROVIDER").unwrap_or_default();
     match service(&name) {
         Some(service) => service.name.to_string(),
         None if name.trim().eq_ignore_ascii_case("gemini") => "gemini".to_string(),
@@ -249,7 +249,7 @@ fn ask_model(service: Option<&'static Service>, in_use: bool) -> Result<Option<V
     Ok(Some(model_settings(service, choice.model)))
 }
 
-/// `/model` and `mynte model`: without a name you pick a service from the list. Then you pick one
+/// `/model` and `nytem model`: without a name you pick a service from the list. Then you pick one
 /// of its models. Returns whether it switched.
 pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
     use crossterm::style::Stylize;
@@ -358,14 +358,14 @@ pub fn choose_model(name: Option<&str>, call: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// `mynte setup`: ask for the free Groq key once, check it, and save it.
+/// `nytem setup`: ask for the free Groq key once, check it, and save it.
 pub fn run_setup() -> Result<()> {
     let Some(path) = config_path() else {
         bail!("could not find your user folder to save the key in. Put GROQ_API_KEY in a .env file instead.");
     };
-    println!("mynte setup");
+    println!("nytem setup");
     println!();
-    println!("mynte uses a FREE cloud model from Groq. You need a free Groq key, once:");
+    println!("nytem uses a FREE cloud model from Groq. You need a free Groq key, once:");
     println!("  1. Open https://console.groq.com and sign in (it is free, no card).");
     println!("  2. Create an API key and copy it.");
     println!("  3. Paste it below. Nothing is shown while you type or paste.");
@@ -385,8 +385,8 @@ pub fn run_setup() -> Result<()> {
     println!("Saved in {}", path.display());
     println!("The key is only in that file in your own user folder. It is never printed or sent anywhere except Groq.");
     println!();
-    println!("All set. Open a project folder and type: mynte");
-    println!("Another model: mynte model. To check everything: mynte doctor");
+    println!("All set. Open a project folder and type: nytem");
+    println!("Another model: nytem model. To check everything: nytem doctor");
     Ok(())
 }
 
@@ -406,11 +406,11 @@ fn tool_version(program: &str) -> Option<String> {
         .map(|l| l.trim().to_string())
 }
 
-/// `mynte doctor`: says what works and what is missing. Exits with an error if the key is
+/// `nytem doctor`: says what works and what is missing. Exits with an error if the key is
 /// missing or refused.
 pub fn run_doctor() -> Result<()> {
     println!(
-        "mynte {} on {} {}",
+        "nytem {} on {} {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH
@@ -419,21 +419,21 @@ pub fn run_doctor() -> Result<()> {
     match config_path() {
         Some(p) if p.exists() => println!("[ok]   saved settings: {}", p.display()),
         Some(p) => println!(
-            "[info] no saved settings yet ({}). `mynte setup` creates them.",
+            "[info] no saved settings yet ({}). `nytem setup` creates them.",
             p.display()
         ),
         None => println!("[info] no user folder found for saved settings"),
     }
     let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let provider = get("MYNTE_PROVIDER")
+    let provider = get("NYTEM_PROVIDER")
         .unwrap_or_else(|| "auto".to_string())
         .trim()
         .to_ascii_lowercase();
     // The Groq key is only tested when Groq is in use.
-    let service = mynte_core::services::service(&provider);
+    let service = nytem_core::services::service(&provider);
     if provider != "gemini" && service.is_none() {
         if let Some(key) = get("GROQ_API_KEY") {
-            match mynte_core::model::check_groq_key(key.trim()) {
+            match nytem_core::model::check_groq_key(key.trim()) {
                 Ok(()) => println!("[ok]   Groq key accepted"),
                 Err(e) => {
                     problems += 1;
@@ -442,7 +442,7 @@ pub fn run_doctor() -> Result<()> {
             }
         }
     }
-    match mynte_core::model::client_from_settings(|k| std::env::var(k).ok()) {
+    match nytem_core::model::client_from_settings(|k| std::env::var(k).ok()) {
         Ok(c) => {
             println!("[ok]   model: {} ({})", c.provider(), c.model_name());
             if c.provider() == "gemini" {
@@ -457,13 +457,13 @@ pub fn run_doctor() -> Result<()> {
             problems += 1;
             println!("[FAIL] model not ready: {e}");
             println!(
-                "       Fix it with `mynte setup` (Groq) or the Gemini settings in the README."
+                "       Fix it with `nytem setup` (Groq) or the Gemini settings in the README."
             );
         }
     }
-    println!("[info] {}", mynte_core::sandbox::status());
+    println!("[info] {}", nytem_core::sandbox::status());
     println!();
-    println!("Tools your own projects may need (mynte itself needs none of them):");
+    println!("Tools your own projects may need (nytem itself needs none of them):");
     for (name, program) in [
         ("git", "git"),
         ("Rust (cargo)", "cargo"),
@@ -512,11 +512,11 @@ mod tests {
     fn the_key_line_is_replaced_and_other_lines_kept() {
         let new = [
             ("GROQ_API_KEY", Some("new".to_string())),
-            ("MYNTE_PROVIDER", Some("auto".to_string())),
+            ("NYTEM_PROVIDER", Some("auto".to_string())),
             ("GROQ_MODEL", None),
         ];
         let out = with_settings("A=1\nGROQ_API_KEY = old\nGROQ_MODEL=x\nB=2\n", &new);
-        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\nMYNTE_PROVIDER=auto\n");
+        assert_eq!(out, "A=1\nB=2\nGROQ_API_KEY=new\nNYTEM_PROVIDER=auto\n");
         assert_eq!(with_settings("", &new[..1]), "GROQ_API_KEY=new\n");
         assert!(is_plain_key("sk-ab_C.9") && !is_plain_key("a\nB=1") && !is_plain_key("a$b"));
     }
@@ -549,7 +549,7 @@ mod tests {
             _ => None,
         };
         let p = config_path_from(get, |_| false).unwrap();
-        assert!(p.ends_with("mynte/config.env") || p.ends_with("mynte\\config.env"));
+        assert!(p.ends_with("nytem/config.env") || p.ends_with("nytem\\config.env"));
         assert!(config_path_from(|_| None, |_| false).is_none());
         // Settings from before the new name are found, until there are new ones.
         let old = |p: &std::path::Path| p.to_string_lossy().contains("triple-m");
@@ -558,9 +558,9 @@ mod tests {
         assert_eq!(
             with_settings(
                 "TRIPLE_M_PROVIDER=nvidia\nNVIDIA_API_KEY=k\n",
-                &[("MYNTE_PROVIDER", Some("groq".into()))]
+                &[("NYTEM_PROVIDER", Some("groq".into()))]
             ),
-            "NVIDIA_API_KEY=k\nMYNTE_PROVIDER=groq\n"
+            "NVIDIA_API_KEY=k\nNYTEM_PROVIDER=groq\n"
         );
     }
 }

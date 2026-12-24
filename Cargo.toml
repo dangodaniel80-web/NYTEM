@@ -1,9 +1,9 @@
 # Workspace: one repository, two crates.
-# - mynte-core: the library with the capability registry and agent logic.
-# - mynte-cli: the command-line program that users run.
+# - nytem-core: the library with the capability registry and agent logic.
+# - nytem-cli: the command-line program that users run.
 [workspace]
 resolver = "2"
-members = ["crates/mynte-core", "crates/mynte-cli"]
+members = ["crates/nytem-core", "crates/nytem-cli"]
 
 [workspace.package]
 version = "0.3.6"

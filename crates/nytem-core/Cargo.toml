@@ -1,6 +1,6 @@
 [package]
-name = "mynte-core"
-description = "Core library for mynte: capability registry and agent logic."
+name = "nytem-core"
+description = "Core library for nytem: capability registry and agent logic."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

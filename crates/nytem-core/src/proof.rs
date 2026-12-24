@@ -437,7 +437,7 @@ pub enum Verdict {
     NotProven,
 }
 
-/// What mynte measured about one run. Nothing in it comes from the model.
+/// What nytem measured about one run. Nothing in it comes from the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub verdict: Verdict,
@@ -472,7 +472,7 @@ impl Receipt {
             Some(m) => m.word(),
             None => "not run".to_string(),
         };
-        let mut text = String::from("Receipt (measured by mynte, not written by the AI)\n");
+        let mut text = String::from("Receipt (measured by nytem, not written by the AI)\n");
         text.push_str(&format!(
             "  check    {}\n  before   {}\n  after    {}\n",
             self.check.as_deref().unwrap_or("none found"),
@@ -970,7 +970,7 @@ fn lock(root: &Path) -> Result<Option<Lock>, String> {
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect();
-    let path = std::env::temp_dir().join(format!("mynte-{name}.lock"));
+    let path = std::env::temp_dir().join(format!("nytem-{name}.lock"));
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -982,7 +982,7 @@ fn lock(root: &Path) -> Result<Option<Lock>, String> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(file))),
         Err(fs::TryLockError::WouldBlock) => {
-            Err("Mynte is already working on this project in another window".to_string())
+            Err("Nytem is already working on this project in another window".to_string())
         }
         Err(fs::TryLockError::Error(_)) => Ok(None),
     }

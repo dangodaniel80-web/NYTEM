@@ -12,10 +12,10 @@ use std::process::{Child, Command};
 use std::sync::OnceLock;
 
 /// Set this to `off` in your own settings to run commands without the sandbox.
-pub const SETTING: &str = "MYNTE_SANDBOX";
+pub const SETTING: &str = "NYTEM_SANDBOX";
 
 /// Added to the output of a command that failed on something the sandbox does not allow.
-pub const HINT: &str = "Mynte's sandbox lets a command write only inside the project (and the temporary folder), and keeps it away from keys in the home folder. Do it inside the project, for example with a virtual environment, or finish and say what the person has to run.";
+pub const HINT: &str = "Nytem's sandbox lets a command write only inside the project (and the temporary folder), and keeps it away from keys in the home folder. Do it inside the project, for example with a virtual environment, or finish and say what the person has to run.";
 
 /// Places with keys, passwords or logins, below the home folder. Commands cannot read them.
 const HIDDEN: &[&str] = &[
@@ -32,7 +32,7 @@ const HIDDEN: &[&str] = &[
     ".mozilla",
     ".cargo/credentials",
     ".cargo/credentials.toml",
-    ".config/mynte",
+    ".config/nytem",
     ".config/triple-m",
     ".config/gcloud",
     ".config/gh",

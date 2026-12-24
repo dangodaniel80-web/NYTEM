@@ -87,6 +87,6 @@ pub enum CoreError {
     #[error("the working tree is {bytes} bytes, over the snapshot limit of {limit} bytes")]
     SnapshotTooLarge { bytes: u64, limit: u64 },
 
-    #[error("this project already has {0} snapshots. Delete old ones from .mynte/snapshots (or .triple-m/snapshots) before taking another")]
+    #[error("this project already has {0} snapshots. Delete old ones from .nytem/snapshots (or .triple-m/snapshots) before taking another")]
     SnapshotLimit(usize),
 }

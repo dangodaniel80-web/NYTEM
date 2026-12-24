@@ -1,6 +1,6 @@
-# Buggy shop: a practice project for mynte
+# Buggy shop: a practice project for nytem
 
-This tiny Python project has bugs on purpose, so you can watch mynte find and fix them.
+This tiny Python project has bugs on purpose, so you can watch nytem find and fix them.
 
 - `total()` skips the first price
 - `discount()` treats 10 as 1000%
@@ -11,7 +11,7 @@ Try it (you need Python):
 
 ```bash
 cd examples/buggy-shop
-mynte
+nytem
 ```
 
 Then type `/fix`. It runs the tests, fixes the bugs, installs the missing package and proves the tests pass.

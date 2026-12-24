@@ -1,11 +1,11 @@
-# Turning mynte into a free app anyone can use — design (proposed, not approved)
+# Turning nytem into a free app anyone can use — design (proposed, not approved)
 
 Status: **proposed**. Nothing here is built. It needs the owner's approval first.
 Written while the owner slept, from what they said in the conversation. Anything marked
 "my call" is a default I chose; the owner can change it.
 
 ## Intent and why
-mynte is an autonomous AI agent for developers. It checks, reviews, explains and edits a
+nytem is an autonomous AI agent for developers. It checks, reviews, explains and edits a
 project, keeps safety snapshots, and never sends secrets anywhere. The owner wants it to be
 **absolutely free**, usable by anyone, and easy to grow into a start-up later. The owner asked
 whether to build a desktop app now. Their words: finish the setup, functions and requirements
@@ -19,7 +19,7 @@ whether to build a desktop app now. Their words: finish the setup, functions and
 - The core stays separate from every front end, so a new front end is a small job.
 
 ## Non-goals
-- No desktop app for now. Decided on 2026-12-22 by the owner: paid signing is too expensive, so mynte
+- No desktop app for now. Decided on 2026-12-22 by the owner: paid signing is too expensive, so nytem
   is a terminal program that also runs in the terminals of editors. The browser window stays as an extra.
 - Not a code generator. It checks, reviews, explains, edits and runs; it does not invent programs.
 - No paid tier, no hosted service that costs money to run, no shared API key.
@@ -41,7 +41,7 @@ whether to build a desktop app now. Their words: finish the setup, functions and
 
 ## Approaches
 **A. Command line + MCP first, desktop later (recommended).** Keep polishing what exists:
-the `mynte` program, the chat screen, the MCP server for Claude Code and other tools. Ship
+the `nytem` program, the chat screen, the MCP server for Claude Code and other tools. Ship
 signed-off Windows/macOS/Linux downloads from CI. Trade-off: no window to click, but developers
 live in terminals and AI tools, and every fix helps every future front end.
 
@@ -50,7 +50,7 @@ doubles the surface to test and secure before the core is steady; I cannot see o
 real window here, so bugs would reach the owner first. Both libraries exist but were not
 tried here.
 
-**C. A local web page (`mynte serve` opens http://localhost in the browser).** One
+**C. A local web page (`nytem serve` opens http://localhost in the browser).** One
 front end that works on every OS, reuses the core, and could later be wrapped as a desktop
 app. Trade-off: a local web server must be locked down (localhost only, a random token, no
 cross-site requests), which is its own security work.
@@ -69,7 +69,7 @@ without a second codebase, and the security work happens once.
 ## Open questions only the owner can answer
 1. First users: developers only, or also people who do not use a terminal? (Decides whether
    the window comes sooner.)
-2. Is the name "mynte" final?
+2. Is the name "nytem" final?
 3. Any appetite for a paid add-on someday? (Today's design says never; say if that changes.)
 
 ## What is left to the builder
