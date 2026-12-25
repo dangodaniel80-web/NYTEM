@@ -16,6 +16,25 @@ Run `nytem` with no command (or `nytem chat --root path/to/project`) to open a c
 - Each job is a separate run. It gets the last few messages, not what the job before it read.
 - Without a keyboard (for example when piped), changes are refused unless the mode is autonomous.
 
+## Prove the work of any AI tool
+
+`nytem prove` writes a receipt for work that Nytem did not do: by Claude Code, Codex, Cursor, Antigravity, another tool or you. It needs no key, uses no AI and sends nothing out.
+
+```bash
+nytem prove run -- claude   # tests, starts claude, tests again when you leave it
+nytem prove start           # or by hand: before the work
+nytem prove finish          # and after it
+```
+
+- **What is run:** `checks.toml` when there is one, else the usual tests, the same as `nytem test`. After the work, the check from *before* the work is run, so a tool cannot swap it for an easier one. If the check or old tests were changed, the work is not called proven.
+- **Nothing is put back without your yes.** When something broke, it asks. In a script, `--put-back` answers yes. Later, `nytem undo` does the same and `nytem redo` brings the work back.
+- **Your own edits count too.** Nytem cannot tell who changed a file, so everything that changed since the start is in the receipt and is put back together. A file you change after the receipt is left alone.
+- **Broken work cannot be hidden by starting again.** When files changed and the work was not measured, or broke something, `start` says no. Finish it, undo it, or say `nytem prove start --again` yourself.
+- **After a fix, run `finish` again.** It compares with the same start.
+- Exit code 0 means proven fixed or still working. 1 means anything else.
+- The command after `--` runs with your own permissions, not in the sandbox. The tests run as in `nytem test`.
+- `.env`, `.git`, `target/`, `node_modules` and similar folders are not in the copy, so changes there are not seen. Things a tool did outside the project are not seen either.
+
 ## Run the agent
 
 `do` runs the agent once, without the chat screen. (Its older name, `agent --goal "..."`, still works.) You give it a goal, and a model decides for itself, step by step, which tool to use next, reads what comes back, and writes a report.
@@ -231,14 +250,16 @@ nytem restore <id> --yes  # make the changes
 `nytem mcp --root path/to/project` runs Nytem as an MCP server on standard input and output, so tools that speak MCP can call it. It is started by the tool, not typed into.
 
 ```bash
-# Claude Code (run from your project folder; the model settings go in with -e):
-claude mcp add nytem -e NYTEM_PROVIDER=groq -e GROQ_API_KEY=your-key -- nytem mcp --root .
+# Claude Code (run from your project folder):
+claude mcp add nytem -- nytem mcp --root . --prove
 ```
 
-Other tools that take an MCP server entry use the same command: `nytem` with the arguments `mcp --root <folder>`. Use the full path to `nytem.exe` on Windows.
+Other tools that take an MCP server entry use the same command: `nytem` with the arguments `mcp --root <folder> --prove`. If the tool does not find it on Windows, use the full path to `nytem.exe`. The [README](../README.md#use-it-in-your-editor) has the lines for Codex, Cursor, VS Code and Antigravity. The key that `nytem setup` saved is used, so none goes in these files.
 
-- Tools offered: `snapshot`, `list_snapshots`, `restore_preview`, `check_rules`, `check_dependencies`, `review_change`, `explain_change`, `check_written_rules` and `investigate` (the read-only agent).
-- It never edits or deletes project files and never runs project commands. It writes only snapshots, in `.nytem/snapshots`. A restore is a preview only: you apply it yourself with `nytem restore`.
+- **With `--prove`** there are two more tools. `prove_start` runs your project's tests and saves a copy of the files. `prove_finish` runs them again and returns the receipt, the same as `nytem prove`. The tests can be code that the AI just wrote, and they run without your tool asking you about that command, so this is off unless you add `--prove`. The AI cannot put files back or start over on top of broken work; only you can.
+- **Tests can take longer than a tool waits.** By their own documents, Codex waits 5 minutes (`tool_timeout_sec`) and Antigravity 3 (`timeoutSeconds`). Nytem allows a check 10 minutes and runs a failing one twice, so 1800 seconds is safe.
+- Tools always offered: `snapshot`, `list_snapshots`, `restore_preview`, `check_rules`, `check_dependencies`, `review_change`, `explain_change`, `check_written_rules` and `investigate` (the read-only agent).
+- It never edits or deletes project files. Without `--prove` it never runs project commands. It writes only snapshots, in `.nytem/snapshots`. A restore is a preview only: you apply it yourself with `nytem restore`.
 - The caller cannot pick another folder: it works on the one `--root` given at start.
 - Tools that use a model send the uncommitted change to the model you configured, with credentials removed. Results have credentials removed too.
 - Standard output carries only protocol messages. Logs go to standard error.

@@ -1,10 +1,47 @@
 # Nytem
 
-Nytem (`nytem`) is a free AI agent that changes your project, checks it, and puts your files back if the check shows that something broke. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
+**Claude Code, Codex, Cursor and Antigravity write the code. Nytem checks it.**
 
-## What makes it different: proven, or put back
+Nytem (`nytem`) is a free proof tool for AI coding. Any AI tool changes your project. Nytem runs your tests before and after, writes a receipt of what really happened, and can put your files back if something broke. It also has a free AI agent of its own. It runs in your terminal, also the one inside VS Code, Cursor, JetBrains and other editors. It is an early version.
 
-Most AI coding tools change your files and then tell you it worked. Nytem does not ask you to take the AI's word for it.
+## Prove the work of any AI tool
+
+Put `nytem prove run --` in front of the tool you use:
+
+```bash
+nytem prove run -- claude
+```
+
+Nytem tests your project and saves a copy of the files. Then your tool starts as always. When you leave it, Nytem tests again and shows a receipt like this:
+
+```text
+Receipt (measured by nytem, not written by the AI)
+  check    npm test
+  before   passed (40 passed, 0 failed)
+  after    failed (38 passed, 2 failed)
+  changed  src/cart.js
+  verdict  It broke something. The check passed before and failed after.
+```
+
+If something broke, it asks whether to put the files back. The same works with `codex`, `agy` or any other program that runs in the terminal.
+
+**For tools with their own window**, such as Cursor or Antigravity, run one line before the work and one after it:
+
+```bash
+nytem prove start
+```
+
+```bash
+nytem prove finish
+```
+
+**Or let the AI tool do it by itself:** see [Use it in your editor](#use-it-in-your-editor).
+
+This needs no key and no AI model, and Nytem sends nothing out. `nytem changes` shows every changed line, `nytem undo` puts the files back, and `nytem redo` brings them again. Nytem cannot tell the tool's edits from yours, so every file that changed since the start counts, and nothing is put back without your yes.
+
+## How it works: proven, or put back
+
+Many AI tools can run your tests too. But then the AI decides what to run and tells you how it went. Nytem does not ask you to take the AI's word for it. The list below is about its own agent. For other tools the measuring is the same, but you decide what is put back.
 
 - **The program measures, not the AI.** Before the agent's first change, Nytem runs your project's own check (`checks.toml`, or the usual tests for Rust, JavaScript, Python, Go, Java, C#, C++ with CMake, Ruby, PHP, Swift, Elixir and Dart). After the last change it runs the same check again.
 - **You get a receipt** of what was run, before and after, and which files changed. The AI does not write it.
@@ -75,6 +112,7 @@ In the chat screen:
 Without the chat screen:
 
 ```bash
+nytem prove run -- claude
 nytem do "fix the failing test"
 nytem changes
 nytem undo
@@ -97,7 +135,36 @@ Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](e
 
 If it says the command is not found, close the editor completely and open it again, so it sees the new program.
 
-**From the editor's own AI (optional).** The AI chat in your editor can use Nytem's checks and reviews. These tools only look: they do not change your project's files. Run `nytem setup` first, then add one file to your project.
+**From your AI tool (optional).** Your AI tool can ask Nytem for the proof by itself. It gets two tools: `prove_start` before the work and `prove_finish` after it. It can forget to call them, so you can also ask for it: "use nytem to prove your work". `nytem prove run` never forgets.
+
+Claude Code, in your project folder:
+
+```bash
+claude mcp add nytem -- nytem mcp --root . --prove
+```
+
+Codex, in `~/.codex/config.toml`. The time is there because tests can take longer than Codex waits:
+
+```toml
+[mcp_servers.nytem]
+command = "nytem"
+args = ["mcp", "--root", "/full/path/to/your/project", "--prove"]
+tool_timeout_sec = 1800
+```
+
+Antigravity, in `.agents/mcp_config.json` in your project:
+
+```json
+{
+  "mcpServers": {
+    "nytem": {
+      "command": "nytem",
+      "args": ["mcp", "--root", "/full/path/to/your/project", "--prove"],
+      "timeoutSeconds": 1800
+    }
+  }
+}
+```
 
 VS Code, in `.vscode/mcp.json`:
 
@@ -107,7 +174,7 @@ VS Code, in `.vscode/mcp.json`:
     "nytem": {
       "type": "stdio",
       "command": "nytem",
-      "args": ["mcp", "--root", "${workspaceFolder}"]
+      "args": ["mcp", "--root", "${workspaceFolder}", "--prove"]
     }
   }
 }
@@ -120,13 +187,13 @@ Cursor, in `.cursor/mcp.json`:
   "mcpServers": {
     "nytem": {
       "command": "nytem",
-      "args": ["mcp", "--root", "${workspaceFolder}"]
+      "args": ["mcp", "--root", "${workspaceFolder}", "--prove"]
     }
   }
 }
 ```
 
-No key goes in these files. More about these tools: [the guide](docs/GUIDE.md#use-nytem-from-claude-code-and-other-ai-tools-mcp).
+These tools never change your project's files. With `--prove`, two of them run your project's tests, which can be code that the AI just wrote; leave `--prove` out if you do not want that. No key goes in these files. The proof needs none; the review tools use the model from `nytem setup`. These lines follow each tool's own documents, but we have not yet tried them inside every tool. More about them: [the guide](docs/GUIDE.md#use-nytem-from-claude-code-and-other-ai-tools-mcp).
 
 ## Models
 

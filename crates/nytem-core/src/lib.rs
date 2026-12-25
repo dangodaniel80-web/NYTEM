@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod model;
 pub mod orchestrator;
 pub mod proof;
+pub mod prove;
 pub mod registry;
 pub mod review;
 pub mod rules;

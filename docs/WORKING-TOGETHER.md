@@ -8,7 +8,7 @@ The engine and everything it does: finding, generating, fixing and proving.
 - `crates/nytem-core/src/` except `model.rs`: `agent.rs`, `actions.rs`, `checks.rs`,
   `snapshot.rs`, `secrets.rs`, `deps.rs`, `rules*.rs`, `review.rs`, `explain.rs`, `mcp.rs`,
   `orchestrator.rs` and the rest
-- `crates/nytem-cli/src/main.rs` (the non-chat commands) and `setup.rs` logic
+- `crates/nytem-cli/src/main.rs` (the non-chat commands), `prove.rs` and `setup.rs` logic
 - `tools/`, `install/`, `.github/workflows/`, `problems.json`
 - Branch names: `agent/<topic>`
 
