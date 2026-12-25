@@ -7,9 +7,11 @@
 //! What the tools can do is deliberately small, and it is fixed here, not chosen by the tool that
 //! calls them:
 //! - they work on one project folder, set when the server starts. A caller cannot pick another;
-//! - they never edit or delete project files and never run project commands. The one thing they
-//!   write is a snapshot, under `.nytem/snapshots`. A restore is shown as a preview only: to
-//!   apply it, run `nytem restore` yourself;
+//! - they never edit or delete project files. The one thing they write in the project is a
+//!   snapshot, under `.nytem/snapshots`. A restore is shown as a preview only: to apply it, run
+//!   `nytem restore` yourself;
+//! - they never run project commands, unless the person started the server with `--prove`. Then
+//!   `prove_start` and `prove_finish` run the project's own check, and nothing else;
 //! - the tools that use a model send the uncommitted change to the model you configured
 //!   (`NYTEM_PROVIDER`), with credentials removed, and say so in their description;
 //! - every result has credentials removed before it is returned.
@@ -23,6 +25,8 @@ use crate::capabilities::{dependency_check_report, rules_check_report};
 use crate::error::CoreError;
 use crate::explain::explain_repo;
 use crate::model::ModelClient;
+use crate::proof::State;
+use crate::prove::Jobs;
 use crate::review::review_repo;
 use crate::rules_review::review_rules;
 use crate::secrets::redact;
@@ -39,6 +43,8 @@ pub type ClientFactory = Box<dyn Fn() -> Result<Box<dyn ModelClient>, CoreError>
 pub struct Server {
     root: PathBuf,
     make_client: ClientFactory,
+    /// Where receipts are kept. Without it, there are no tools that run the project's check.
+    jobs: Option<Jobs>,
 }
 
 struct ToolDef {
@@ -96,9 +102,38 @@ const TOOLS: &[ToolDef] = &[
     },
 ];
 
+/// Only offered when the person turned them on: they run a command that the project names.
+const PROOF_TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "prove_start",
+        description: "Call this before you change any file for a coding task. Runs the project's own tests and saves a copy of the files, so prove_finish can compare. Can take minutes.",
+        args: &[],
+    },
+    ToolDef {
+        name: "prove_finish",
+        description: "Call this after your last change. Runs the same tests again and returns a receipt measured by nytem: what passed before and after, and which files and tests changed. Show the receipt to the user word for word. Can take minutes.",
+        args: &[],
+    },
+];
+
 impl Server {
     pub fn new(root: PathBuf, make_client: ClientFactory) -> Self {
-        Self { root, make_client }
+        Self {
+            root,
+            make_client,
+            jobs: None,
+        }
+    }
+
+    /// Adds the tools that run the project's check. Receipts are kept in `jobs`.
+    pub fn with_proof(mut self, jobs: Jobs) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    fn tools(&self) -> impl Iterator<Item = &'static ToolDef> {
+        let proof = self.jobs.as_ref().map_or(&[][..], |_| PROOF_TOOLS);
+        proof.iter().chain(TOOLS)
     }
 
     /// Handles one incoming line. Returns the reply line, or None when no reply is due
@@ -130,7 +165,7 @@ impl Server {
         let reply = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(tools_list()),
+            "tools/list" => Ok(self.tools_list()),
             "tools/call" => self.call(&params),
             other => Err((-32601, format!("method not found: {other}"))),
         };
@@ -140,17 +175,49 @@ impl Server {
         })
     }
 
+    fn tools_list(&self) -> Value {
+        let tools: Vec<Value> = self
+            .tools()
+            .map(|t| {
+                let mut properties = serde_json::Map::new();
+                let mut required = Vec::new();
+                for (arg, what) in t.args {
+                    properties.insert(
+                        (*arg).to_string(),
+                        json!({"type": "string", "description": what}),
+                    );
+                    required.push(json!(arg));
+                }
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                    },
+                })
+            })
+            .collect();
+        json!({ "tools": tools })
+    }
+
     fn initialize(&self, params: &Value) -> Value {
         let version = params
             .get("protocolVersion")
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        let proof = if self.jobs.is_some() {
+            "When you change code here, call prove_start before the first change and prove_finish after the last one, then show the user the receipt word for word. If it says something broke, fix that and call prove_finish again, without weakening the tests. These two run the project's own tests; the other tools never run project commands."
+        } else {
+            "They never run project commands."
+        };
         json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "nytem", "version": env!("CARGO_PKG_VERSION")},
             "instructions": format!(
-                "nytem checks and reviews the project at {}. Its tools never edit or delete project files and never run project commands. Tools that use a model send the uncommitted change to the model the user configured, with credentials removed.",
+                "nytem checks and reviews the project at {}. Its tools never edit or delete project files. {proof} Tools that use a model send the uncommitted change to the model the user configured, with credentials removed.",
                 self.root.display()
             ),
         })
@@ -161,8 +228,8 @@ impl Server {
             .get("name")
             .and_then(Value::as_str)
             .ok_or((-32602, "tools/call needs a tool name".to_string()))?;
-        let def = TOOLS
-            .iter()
+        let def = self
+            .tools()
             .find(|t| t.name == name)
             .ok_or((-32602, format!("unknown tool: {name}")))?;
         let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -186,6 +253,8 @@ impl Server {
                 .to_string()
         };
         let outcome = match name {
+            "prove_start" => self.prove_start(),
+            "prove_finish" => self.prove_finish(),
             "snapshot" => self.snapshot(),
             "list_snapshots" => self.list_snapshots(),
             "restore_preview" => self.restore_preview(&text("id")),
@@ -199,6 +268,35 @@ impl Server {
             _ => Err("unknown tool".to_string()),
         };
         Ok(tool_result(outcome))
+    }
+
+    fn prove_start(&self) -> Result<String, String> {
+        let jobs = self.jobs.as_ref().ok_or("unknown tool")?;
+        let start = jobs
+            .start(&self.root, false, snapshot::DEFAULT_LIMIT_BYTES, None)
+            .map_err(|why| format!("Not started. {why} (Call prove_finish. The user can also run `nytem undo` or `nytem prove start --again`.)"))?;
+        Ok(match &start.check {
+            Some(check) => format!(
+                "Started. Check: {}. Before: {}. Now do the work, then call prove_finish.",
+                check.label(),
+                start.before.word()
+            ),
+            None => "Started. This project has no tests that nytem can find, so the work can not be called proven. Now do the work, then call prove_finish.".to_string(),
+        })
+    }
+
+    fn prove_finish(&self) -> Result<String, String> {
+        let jobs = self.jobs.as_ref().ok_or("unknown tool")?;
+        let (_, receipt) = jobs.finish(&self.root, None)?;
+        let Some(receipt) = receipt else {
+            return Ok("No file has changed since the start, so there is no receipt.".to_string());
+        };
+        let mut text = receipt.render();
+        text.push_str("\nThe user can see every line with `nytem changes` and put the files back with `nytem undo`.\n");
+        if let Some(after) = receipt.after.filter(|m| m.state == State::Failed) {
+            text.push_str(&format!("\nWhat the check printed:\n{}\n", after.detail));
+        }
+        Ok(text)
     }
 
     fn with_client(
@@ -274,33 +372,6 @@ impl Server {
         }
         Ok(text)
     }
-}
-
-fn tools_list() -> Value {
-    let tools: Vec<Value> = TOOLS
-        .iter()
-        .map(|t| {
-            let mut properties = serde_json::Map::new();
-            let mut required = Vec::new();
-            for (arg, what) in t.args {
-                properties.insert(
-                    (*arg).to_string(),
-                    json!({"type": "string", "description": what}),
-                );
-                required.push(json!(arg));
-            }
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                },
-            })
-        })
-        .collect();
-    json!({ "tools": tools })
 }
 
 /// The result of a tool call. A failure is a result with `isError`, so the caller's model can
@@ -421,6 +492,33 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(!tool["description"].as_str().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn the_proof_tools_are_there_only_when_turned_on() {
+        let (d, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = d.path().join("page.html");
+        std::fs::write(&file, "<p>hi</p>").unwrap();
+        let off = server(d.path());
+        assert_eq!(
+            call(&off, "prove_start", json!({}))["error"]["code"],
+            -32602
+        );
+        let on = server(d.path()).with_proof(Jobs::new(own.path().to_path_buf()));
+        let list = ask(&on, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        assert_eq!(list["result"]["tools"][0]["name"], "prove_start");
+        assert_eq!(
+            call(&on, "prove_finish", json!({}))["result"]["isError"],
+            true
+        );
+        assert!(text_of(&call(&on, "prove_start", json!({}))).starts_with("Started."));
+        std::fs::write(&file, "<a href=\"nowhere.html\">hi</a>").unwrap();
+        let receipt = text_of(&call(&on, "prove_finish", json!({})));
+        assert!(receipt.contains("It broke something"), "{receipt}");
+        // Another start does not make the broken file the new normal.
+        let again = call(&on, "prove_start", json!({}));
+        assert_eq!(again["result"]["isError"], true);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("nowhere"));
     }
 
     #[test]

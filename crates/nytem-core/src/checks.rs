@@ -226,7 +226,7 @@ pub fn looks_like_secret_name(name: &str) -> bool {
 
 /// On Windows, tools such as npm are `.cmd` files, which are not found by their bare name. This
 /// looks for them where the system would. Elsewhere the name is used as it is.
-fn find_program(root: &Path, program: &str) -> std::path::PathBuf {
+pub fn find_program(root: &Path, program: &str) -> std::path::PathBuf {
     // Windows looks for `./tool` from the folder nytem was started in. Everywhere else, and
     // here, it means the one in the project.
     if cfg!(windows) && program.contains(['/', '\\']) {

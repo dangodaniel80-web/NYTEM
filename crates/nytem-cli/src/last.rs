@@ -1,61 +1,35 @@
 //! What the last run did, and moving it back and forth: `/changes`, `/undo` and `/redo` on the
 //! chat screen, and the same three as commands.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 use crossterm::style::Stylize;
 use nytem_core::proof::{self, Receipt};
+use nytem_core::prove::Jobs;
 use nytem_core::secrets::strip_controls;
 use nytem_core::snapshot;
-use serde::{Deserialize, Serialize};
 
 const SHOWN_LINES: usize = 60;
 /// Above this many comparisons a changed part is shown as a whole, not line by line.
 const DIFF_LIMIT: usize = 4_000_000;
 
-/// One project's last receipt. The folder is in it, so a mix-up of names is noticed.
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    project: PathBuf,
-    receipt: Receipt,
-}
-
 /// Receipts are kept in your own settings folder and never read from the project: a project you
 /// downloaded could bring a false one.
-fn folder() -> Option<PathBuf> {
-    Some(crate::setup::config_path()?.with_file_name("last-jobs"))
-}
-
-fn file_for(folder: &Path, project: &Path) -> PathBuf {
-    let name = snapshot::hash_text(&project.to_string_lossy());
-    folder.join(format!("{name}.json"))
-}
-
-fn load_from(folder: &Path, root: &Path) -> Option<Receipt> {
-    let project = root.canonicalize().ok()?;
-    let text = std::fs::read_to_string(file_for(folder, &project)).ok()?;
-    let saved: Saved = serde_json::from_str(&text).ok()?;
-    (saved.project == project).then_some(saved.receipt)
-}
-
-fn save_to(folder: &Path, root: &Path, receipt: &Receipt) -> std::io::Result<()> {
-    let project = root.canonicalize()?;
-    std::fs::create_dir_all(folder)?;
-    let path = file_for(folder, &project);
-    let receipt = receipt.clone();
-    std::fs::write(path, serde_json::to_string(&Saved { project, receipt })?)
+pub fn jobs() -> Option<Jobs> {
+    let folder = crate::setup::config_path()?.with_file_name("last-jobs");
+    Some(Jobs::new(folder))
 }
 
 /// The last run in this project that changed something, if there was one.
 pub fn load(root: &Path) -> Option<Receipt> {
-    load_from(&folder()?, root)
+    jobs()?.receipt(root)
 }
 
 /// Remembers a run. If that fails only a later undo is lost, so nothing is stopped.
 pub fn save(root: &Path, receipt: &Receipt) {
-    if let Some(folder) = folder() {
-        let _ = save_to(&folder, root, receipt);
+    if let Some(jobs) = jobs() {
+        let _ = jobs.save_receipt(root, receipt);
     }
 }
 
@@ -82,7 +56,9 @@ pub fn step(root: &Path, back: bool, call: &str, sure: impl FnOnce() -> bool) ->
         }
         return Ok(());
     }
-    if back {
+    if back && receipt.outside {
+        println!("  This puts back every file that changed since the start, your own edits too:");
+    } else if back {
         println!("  This puts back the last thing the agent changed:");
     } else {
         println!("  This brings the agent's version back:");
@@ -215,42 +191,6 @@ fn diff(before: &str, after: &str) -> Vec<(char, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nytem_core::proof::Verdict;
-
-    #[test]
-    fn a_receipt_is_kept_outside_the_project_and_only_for_that_project() {
-        let (store, a, b) = (
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-        );
-        let receipt = Receipt {
-            verdict: Verdict::StillWorking,
-            summary: String::new(),
-            check: None,
-            before: None,
-            after: None,
-            changed: vec![],
-            created: vec![],
-            tests_changed: vec![],
-            not_ours: vec![],
-            changes: vec![],
-            snapshot: "one".into(),
-            put_back: false,
-            undone: false,
-            agent_version: None,
-        };
-        assert_eq!(load_from(store.path(), a.path()), None);
-        save_to(store.path(), a.path(), &receipt).unwrap();
-        assert_eq!(load_from(store.path(), a.path()), Some(receipt));
-        assert_eq!(load_from(store.path(), b.path()), None);
-        assert_eq!(std::fs::read_dir(a.path()).unwrap().count(), 0);
-        // A file that was copied to another project's name is refused.
-        let name =
-            |dir: &tempfile::TempDir| file_for(store.path(), &dir.path().canonicalize().unwrap());
-        std::fs::copy(name(&a), name(&b)).unwrap();
-        assert_eq!(load_from(store.path(), b.path()), None);
-    }
 
     #[test]
     fn a_diff_shows_only_what_changed() {

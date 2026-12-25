@@ -366,13 +366,41 @@ pub struct Change {
     pub after: Option<String>,
 }
 
+/// Every file that differs from snapshot `id` now, whoever changed it.
+pub fn all_changes(root: &Path, id: &str) -> Result<Vec<Change>, CoreError> {
+    let manifest = read_manifest(&snapshot_dir(root, id)?, id)?;
+    let mut before: BTreeMap<String, String> = manifest
+        .files
+        .into_iter()
+        .map(|f| (f.path, f.sha256))
+        .collect();
+    let mut changes = Vec::new();
+    for (path, live, _) in collect_files(root)? {
+        let after = Some(hash_file(&live)?);
+        let before = before.remove(&path);
+        if before != after {
+            changes.push(Change {
+                path,
+                before,
+                after,
+            });
+        }
+    }
+    // What is left was in the snapshot and is gone now.
+    changes.extend(before.into_iter().map(|(path, hash)| Change {
+        path,
+        before: Some(hash),
+        after: None,
+    }));
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(changes)
+}
+
 /// What differs from snapshot `id` now: the changes the run made, and the paths that somebody
 /// else changed in the meantime. A file counts as the run's when the agent wrote exactly what is
 /// there now, or when it was last changed while one of its commands was running.
 pub fn run_changes(root: &Path, id: &str) -> Result<(Vec<Change>, Vec<String>), CoreError> {
-    let dir = snapshot_dir(root, id)?;
-    let manifest = read_manifest(&dir, id)?;
-    let log = read_log(&dir)?;
+    let log = read_log(&snapshot_dir(root, id)?)?;
     // The system's file clock can be a few milliseconds behind.
     let by_command = |live: &Path| {
         let changed = fs::metadata(live).and_then(|m| m.modified()).map(millis);
@@ -382,45 +410,18 @@ pub fn run_changes(root: &Path, id: &str) -> Result<(Vec<Change>, Vec<String>), 
                 .any(|(start, end)| (start.saturating_sub(50)..=*end).contains(&at))
         })
     };
-    let mut before: BTreeMap<String, String> = manifest
-        .files
-        .into_iter()
-        .map(|f| (f.path, f.sha256))
-        .collect();
-    let (mut ours, mut others) = (Vec::new(), Vec::new());
-    for (path, live, _) in collect_files(root)? {
-        let after = Some(hash_file(&live)?);
-        let was = before.remove(&path);
-        if was == after {
-            continue;
-        }
-        if log.written.get(&path) == after.as_ref() || by_command(&live) {
-            ours.push(Change {
-                path,
-                before: was,
-                after,
-            });
-        } else {
-            others.push(path);
-        }
-    }
-    // What is left was in the snapshot and is gone now.
-    for (path, hash) in before {
-        let deleted = Path::new(&path)
-            .ancestors()
-            .any(|part| log.deleted.contains(&relative(Path::new(""), part)));
-        if deleted || !log.commands.is_empty() {
-            ours.push(Change {
-                path,
-                before: Some(hash),
-                after: None,
-            });
-        } else {
-            others.push(path);
-        }
-    }
-    ours.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((ours, others))
+    let (ours, others): (Vec<Change>, Vec<Change>) =
+        all_changes(root, id)?.into_iter().partition(|change| {
+            if change.after.is_some() {
+                return log.written.get(&change.path) == change.after.as_ref()
+                    || by_command(&root.join(&change.path));
+            }
+            !log.commands.is_empty()
+                || Path::new(&change.path)
+                    .ancestors()
+                    .any(|part| log.deleted.contains(&relative(Path::new(""), part)))
+        });
+    Ok((ours, others.into_iter().map(|c| c.path).collect()))
 }
 
 /// Moves a run's files back to how they were before it (`back`), or forward to how it left them.

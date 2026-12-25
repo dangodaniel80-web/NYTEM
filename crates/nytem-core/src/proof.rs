@@ -33,7 +33,7 @@ use crate::snapshot::{self, Change};
 pub const PROOF_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How a project checks itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectCheck {
     /// The commands, run in order. All must pass.
     pub commands: Vec<Vec<String>>,
@@ -463,6 +463,10 @@ pub struct Receipt {
     pub undone: bool,
     /// The snapshot that holds the agent's version, once the files were put back.
     pub agent_version: Option<String>,
+    /// True when something other than nytem did the work. Every change since the start is then in
+    /// it, also the ones you made yourself.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 impl Receipt {
@@ -757,7 +761,7 @@ pub fn run_proven(
     let mut first = true;
     let mut check: Option<ProjectCheck> = None;
     let mut before: Option<Measured> = None;
-    let mut problems_before = Vec::new();
+    let mut problems = Vec::new();
     let mut allowed = true;
     let mut outcome = {
         let mut inner = |mutation: &Mutation| -> bool {
@@ -778,7 +782,7 @@ pub fn run_proven(
                         }
                     }
                     None => {
-                        problems_before = basic::problems(root);
+                        problems = basic::problems(root);
                         before = Some(Measured::new(State::NoTests, ""));
                     }
                 }
@@ -802,20 +806,7 @@ pub fn run_proven(
             receipt: None,
         };
     }
-    let again = |cancel| match &check {
-        Some(found) => measure(root, found, PROOF_TIMEOUT, cancel),
-        None => {
-            let new: Vec<String> = basic::problems(root)
-                .into_iter()
-                .filter(|p| !problems_before.contains(p))
-                .collect();
-            if new.is_empty() {
-                Measured::new(State::NoTests, "")
-            } else {
-                Measured::new(State::Failed, new.join("\n"))
-            }
-        }
-    };
+    let again = |cancel| measure_again(root, check.as_ref(), &problems, cancel);
     let mut stopped = config.cancelled();
     let mut after = (allowed && !stopped).then(|| again(cancel));
     // One more try before everything is put back: the model now sees what it broke. The check is
@@ -845,9 +836,81 @@ pub fn run_proven(
             }
         }
     }
-    let mut tests_changed = changed_tests(root, &id, &changes, check.as_ref());
+    let mut receipt = write_receipt(Work {
+        root,
+        id,
+        check: check.as_ref(),
+        before,
+        after,
+        changes,
+        not_ours,
+        again: &|| again(cancel),
+        cancelled: &|| config.cancelled(),
+    });
+    if !allowed && !stopped {
+        receipt.summary = "Not proven. You did not allow the project's check to run.".into();
+    }
+    if receipt.verdict == Verdict::Broke {
+        put_back(root, &mut receipt, config.snapshot_limit, &|| again(None));
+    }
+    ProvenOutcome {
+        outcome,
+        receipt: Some(receipt),
+    }
+}
+
+/// Runs the check once more, or the basic checks when the project has none. `problems` are what
+/// the basic checks found before the work.
+fn measure_again(
+    root: &Path,
+    check: Option<&ProjectCheck>,
+    problems: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Measured {
+    if let Some(found) = check {
+        return measure(root, found, PROOF_TIMEOUT, cancel);
+    }
+    let new: Vec<String> = basic::problems(root)
+        .into_iter()
+        .filter(|p| !problems.contains(p))
+        .collect();
+    if new.is_empty() {
+        Measured::new(State::NoTests, "")
+    } else {
+        Measured::new(State::Failed, new.join("\n"))
+    }
+}
+
+/// Work that is done and measured, ready to be judged.
+struct Work<'a> {
+    root: &'a Path,
+    id: String,
+    check: Option<&'a ProjectCheck>,
+    before: Option<Measured>,
+    after: Option<Measured>,
+    changes: Vec<Change>,
+    not_ours: Vec<String>,
+    again: &'a dyn Fn() -> Measured,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+/// Judges the work. When it seems to have broken something, the check is run once more.
+fn write_receipt(work: Work) -> Receipt {
+    let Work {
+        root,
+        id,
+        check,
+        before,
+        mut after,
+        changes,
+        not_ours,
+        again,
+        cancelled,
+    } = work;
+    let mut stopped = cancelled();
+    let mut tests_changed = changed_tests(root, &id, &changes, check);
     let new = new_tests(root, &id, &changes, &mut tests_changed);
-    if check.is_some() && find_check(root) != check && tests_changed.is_empty() {
+    if check.is_some() && find_check(root).as_ref() != check && tests_changed.is_empty() {
         tests_changed.push("the project's test command".to_string());
     }
     let changed_before_judging = tests_changed.clone();
@@ -862,10 +925,10 @@ pub fn run_proven(
     // the same thing twice.
     let failed_once = after.as_ref().is_some_and(|m| m.state == State::Failed);
     if verdict == Verdict::Broke && check.is_some() && failed_once && !stopped {
-        let second = again(cancel);
+        let second = again();
         let mut found = changed_before_judging;
         let (kind, said) = judge(true, before.as_ref(), Some(&second), &mut found, &new);
-        stopped = config.cancelled();
+        stopped = cancelled();
         if !stopped && kind != Verdict::Broke {
             verdict = kind;
             summary = format!(
@@ -875,6 +938,9 @@ pub fn run_proven(
             tests_changed = found;
         }
     }
+    if stopped {
+        summary = "Not proven. You stopped the run before it could be checked.".into();
+    }
     let names = |new: bool| {
         changes
             .iter()
@@ -882,10 +948,10 @@ pub fn run_proven(
             .map(|c| c.path.clone())
             .collect()
     };
-    let mut receipt = Receipt {
+    Receipt {
         verdict,
         summary,
-        check: Some(match &check {
+        check: Some(match check {
             Some(found) => found.label(),
             None => "basic checks (links and data files)".to_string(),
         }),
@@ -900,43 +966,116 @@ pub fn run_proven(
         put_back: false,
         undone: false,
         agent_version: None,
-    };
-    if stopped {
-        receipt.summary = "Not proven. You stopped the run before it could be checked.".into();
-    } else if !allowed {
-        receipt.summary = "Not proven. You did not allow the project's check to run.".into();
+        outside: false,
     }
-    if receipt.verdict == Verdict::Broke {
-        match toggle_locked(root, &mut receipt, config.snapshot_limit) {
-            Ok(left) => {
-                receipt.put_back = true;
-                // Measured again: only then is it true that things are as they were.
-                let now = again(None);
-                let fine = matches!(now.state, State::Passed | State::NoTests)
-                    || receipt.before.as_ref().is_some_and(|b| {
-                        b.state == now.state && b.passed == now.passed && b.failed == now.failed
-                    });
-                receipt.summary.push_str(if fine {
-                    " Your files were put back, and I checked: it is as before."
-                } else {
-                    " Your files were put back, but the check still does not give the same result as before."
+}
+
+/// Puts the files back, measures again, and adds to the receipt what came of it.
+fn put_back(root: &Path, receipt: &mut Receipt, limit: u64, again: &dyn Fn() -> Measured) {
+    match toggle_locked(root, receipt, limit) {
+        Ok(left) => {
+            receipt.put_back = true;
+            // Measured again: only then is it true that things are as they were.
+            let now = again();
+            let fine = matches!(now.state, State::Passed | State::NoTests)
+                || receipt.before.as_ref().is_some_and(|b| {
+                    b.state == now.state && b.passed == now.passed && b.failed == now.failed
                 });
-                if !left.is_empty() {
-                    receipt.summary.push_str(&format!(
-                        " Left alone, because they were changed since: {}.",
-                        short_list(&left)
-                    ));
-                }
+            receipt.summary.push_str(if fine {
+                " Your files were put back, and I checked: it is as before."
+            } else {
+                " Your files were put back, but the check still does not give the same result as before."
+            });
+            if !left.is_empty() {
+                receipt.summary.push_str(&format!(
+                    " Left alone, because they were changed since: {}.",
+                    short_list(&left)
+                ));
             }
-            Err(e) => receipt.summary.push_str(&format!(
-                " Your files could not be put back automatically ({e})."
-            )),
         }
+        Err(e) => receipt.summary.push_str(&format!(
+            " Your files could not be put back automatically ({e})."
+        )),
     }
-    ProvenOutcome {
-        outcome,
-        receipt: Some(receipt),
+}
+
+/// How a project was before somebody else worked on it: another AI tool, or you.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    /// The snapshot from before the work.
+    pub snapshot: String,
+    /// The check found then. The same one is run at the end, whatever the project says by then.
+    pub check: Option<ProjectCheck>,
+    pub before: Measured,
+    problems: Vec<String>,
+}
+
+impl Start {
+    /// Runs the project's check and takes a snapshot, before the work begins.
+    pub fn new(root: &Path, limit: u64, cancel: Option<&AtomicBool>) -> Result<Self, String> {
+        let _lock = lock(root)?;
+        let check = find_check(root);
+        let (before, problems) = match &check {
+            Some(found) => (measure(root, found, PROOF_TIMEOUT, cancel), Vec::new()),
+            None => (Measured::new(State::NoTests, ""), basic::problems(root)),
+        };
+        if is_set(cancel) {
+            return Err("it was stopped".to_string());
+        }
+        // After the check, so files that the check makes are not counted as work.
+        let snapshot = snapshot::new_id();
+        snapshot::create_automatic(root, &snapshot, limit).map_err(|e| e.to_string())?;
+        Ok(Self {
+            snapshot,
+            check,
+            before,
+            problems,
+        })
     }
+
+    /// Runs the same check again and writes the receipt. `None` when no file changed. Nothing is
+    /// put back.
+    pub fn finish(
+        &self,
+        root: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Receipt>, String> {
+        let _lock = lock(root)?;
+        // Looked at before the check runs again, so files the check makes are not counted.
+        let changes = snapshot::all_changes(root, &self.snapshot).map_err(|e| e.to_string())?;
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let again = || measure_again(root, self.check.as_ref(), &self.problems, cancel);
+        let mut receipt = write_receipt(Work {
+            root,
+            id: self.snapshot.clone(),
+            check: self.check.as_ref(),
+            before: Some(self.before.clone()),
+            after: Some(again()),
+            changes,
+            not_ours: Vec::new(),
+            again: &again,
+            cancelled: &|| is_set(cancel),
+        });
+        if is_set(cancel) {
+            receipt.verdict = Verdict::NotProven;
+        }
+        receipt.outside = true;
+        Ok(Some(receipt))
+    }
+
+    /// Puts the files of this work back and runs the check again. The summary says what came of it.
+    pub fn put_back(&self, root: &Path, receipt: &mut Receipt, limit: u64) -> Result<(), String> {
+        let _lock = lock(root)?;
+        let again = || measure_again(root, self.check.as_ref(), &self.problems, None);
+        put_back(root, receipt, limit, &again);
+        Ok(())
+    }
+}
+
+fn is_set(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The goal of the second try: the first one, and what the check says now.

@@ -3,6 +3,7 @@
 mod chat;
 mod last;
 mod pick;
+mod prove;
 mod setup;
 mod window;
 
@@ -126,6 +127,15 @@ enum Command {
         root: PathBuf,
     },
 
+    /// Prove the work of any AI tool: Claude Code, Codex, Cursor, Antigravity or you
+    ///
+    /// Nytem runs your project's tests before and after the work and writes a receipt. It needs no
+    /// key and sends nothing out. For example: nytem prove run -- claude
+    Prove {
+        #[command(subcommand)]
+        step: prove::Step,
+    },
+
     /// Connect the free AI model (once)
     ///
     /// Asks for your free Groq key, checks it, and saves it in your own user folder. Nothing is
@@ -243,12 +253,15 @@ enum Command {
 
     /// Let your editor's AI use nytem (your editor starts this)
     ///
-    /// An MCP server on standard input and output. Its tools cannot edit or delete project files or
-    /// run project commands. Do not type into it.
+    /// An MCP server on standard input and output. Its tools cannot edit or delete project files.
+    /// They run no project commands, except your tests when you add --prove. Do not type into it.
     Mcp {
         /// The one project folder the tools work on.
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Also offer prove_start and prove_finish, which run the project's own tests.
+        #[arg(long)]
+        prove: bool,
     },
 
     /// List the built-in checks (for contributors)
@@ -329,7 +342,8 @@ fn main() -> Result<()> {
     match command {
         Command::Chat { root } => chat::run(root),
         Command::Window { root, no_open } => window::run(root, !no_open),
-        Command::Mcp { root } => run_mcp(root),
+        Command::Mcp { root, prove } => run_mcp(root, prove),
+        Command::Prove { step } => prove::run(step),
         Command::Setup => setup::run_setup(),
         Command::Model { name } => setup::choose_model(name.as_deref(), "nytem ").map(|_| ()),
         Command::Changes { root } => last::show(&root),
@@ -729,16 +743,21 @@ fn run_review(root: &Path) -> Result<()> {
 
 /// Serves MCP on standard input and output until the caller closes the input. Only protocol
 /// messages go to standard output; everything else goes to standard error.
-fn run_mcp(root: PathBuf) -> Result<()> {
+fn run_mcp(root: PathBuf, prove: bool) -> Result<()> {
     use std::io::{BufRead, Write};
     if !root.is_dir() {
         bail!("the folder {} does not exist.", root.display());
     }
-    let root = root.canonicalize()?;
-    let server = nytem_core::mcp::Server::new(
+    // Not `canonicalize`: on Windows that gives a path in which npm and other .cmd files cannot run.
+    let root = std::path::absolute(root)?;
+    let mut server = nytem_core::mcp::Server::new(
         root.clone(),
         Box::new(|| client_from_settings(|key| std::env::var(key).ok())),
     );
+    if prove {
+        let jobs = last::jobs().context("There is no folder of your own to keep receipts in.")?;
+        server = server.with_proof(jobs);
+    }
     eprintln!("nytem MCP server ready for {}", root.display());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();

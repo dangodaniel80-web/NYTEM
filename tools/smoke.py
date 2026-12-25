@@ -134,6 +134,46 @@ check("changes shows the lines", code == 0 and "- " in out and "a + b" in out, o
 check("nothing about the job is kept in the project", sorted(os.listdir(os.path.join(work, ".nytem"))) == [".gitignore", "snapshots"], "")
 server.shutdown()
 
+# Work by another tool. "Another tool" is a small Python program here.
+def other(text):
+    return [sys.executable, "-c", f"open('calc.py', 'w').write({text!r})"]
+
+good, bad = "def add(a, b):\n    return a + b\n", "def add(a, b):\n    return a - b\n"
+code, out = run(["prove", "finish", "--root", work], work, own)
+check("prove finish needs a start", code != 0 and "Nothing was started" in out, out)
+code, out = run(["prove", "start", "--root", work], work, own)
+check("prove start measures the project", code == 0 and "failed" in out, out)
+open(calc, "w").write(good)
+code, out = run(["prove", "finish", "--root", work], work, own)
+check("work by another tool is proven", code == 0 and "Proven fixed" in out, out)
+code, out = run(["prove", "run", "--root", work, "--"] + other(bad), work, own)
+check("broken work is reported and left in place", code == 1 and "It broke something" in out and open(calc).read() == bad, out)
+code, out = run(["undo", "--root", work, "--yes"], work, own)
+check("undo puts another tool's work back", code == 0 and open(calc).read() == good, out)
+code, out = run(["prove", "run", "--put-back", "--root", work, "--"] + other(bad), work, own)
+check("--put-back puts broken work back and checks", code == 1 and "it is as before" in out and open(calc).read() == good, out)
+code, out = run(["prove", "run", "--root", work, "--", "no-such-program-here"], work, own)
+check("a command that is not there gives a clear error", code != 0 and "no-such-program-here could not be started" in out, out)
+
+def ask(proc, name):
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}) + "\n")
+    proc.stdin.flush()
+    return proc.stdout.readline()
+
+mcp = subprocess.Popen([BIN, "mcp", "--prove"], cwd=work, env=dict(os.environ, **own), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+timer = threading.Timer(60, mcp.kill)
+timer.start()
+try:
+    first = ask(mcp, "prove_start")
+    open(calc, "w").write(bad)
+    second = ask(mcp, "prove_finish")
+finally:
+    timer.cancel()
+    mcp.kill()
+check("another AI tool gets a receipt over MCP", "Before: passed" in first and "It broke something" in second, first + second)
+code, out = run(["undo", "--root", work, "--yes"], work, own)
+check("and the person can put that work back", code == 0 and open(calc).read() == good, out)
+
 hostile = tempfile.mkdtemp(prefix="tm env ")
 open(os.path.join(hostile, ".env"), "w").write("SSL_CERT_FILE=/nope-planted.pem\nNYTEM_LOCAL_ONLY=1\n")
 open(os.path.join(hostile, "requirements.txt"), "w").write("requests\n")
