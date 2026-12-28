@@ -325,6 +325,10 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
                 "/review",
                 "review your own changes that are not committed yet",
             ),
+            (
+                "/scan URL",
+                "scan a live website you are allowed to test for loopholes",
+            ),
         ],
     ),
     (
@@ -830,6 +834,46 @@ fn tell(result: Result<()>) {
     }
 }
 
+/// Scans a live website for security loopholes and prints what it finds. Defensive only: it sends
+/// plain GET requests to pages the site already serves and never attacks or tries to break in.
+fn website_scan(url: &str) {
+    use nytem_core::scan;
+    say(
+        "Only scan a website you own, or one you are allowed to test.",
+        grey,
+    );
+    std::env::set_var("NYTEM_SCAN_URL", url);
+    let fetch = match scan::HttpFetch::new() {
+        Ok(fetch) => fetch,
+        Err(e) => return say(&e, red),
+    };
+    println!("  Scanning {url} (safe GET requests only)...");
+    let findings = match scan::scan_site(&fetch, url) {
+        Ok(findings) => findings,
+        Err(e) => return say(&e, red),
+    };
+    if findings.is_empty() {
+        say(
+            "No loopholes found by this scan. It checks headers, cookies, TLS and a few exposed paths only, so it cannot prove the whole site is safe.",
+            grey,
+        );
+        return;
+    }
+    for finding in &findings {
+        println!();
+        println!("  [{}] {}", finding.risk.word(), finding.what);
+        println!("      where: {}", finding.at);
+        println!("      why:   {}", finding.why);
+        println!("      fix:   {}", finding.fix);
+    }
+    println!();
+    println!("  {} finding(s).", findings.len());
+    say(
+        "This scan only looks; fix each one in the site's own code or server settings.",
+        grey,
+    );
+}
+
 /// Runs the interactive session until you quit.
 pub fn run(root: PathBuf) -> Result<()> {
     if !root.is_dir() {
@@ -930,6 +974,16 @@ pub fn run(root: PathBuf) -> Result<()> {
                     ctl.running.store(false, Ordering::Relaxed);
                 }
                 SlashAction::Review => tell(crate::run_review(&root)),
+                SlashAction::Scan { url } => {
+                    if url.trim().is_empty() {
+                        say(
+                            "Give a web address, like /scan https://example.com. Only scan a site you own or are allowed to test.",
+                            grey,
+                        );
+                    } else {
+                        website_scan(url.trim());
+                    }
+                }
                 SlashAction::Changes => tell(crate::last::show(&root)),
                 SlashAction::Undo { back } => {
                     tell(crate::last::step(&root, back, "/", || {
@@ -1102,6 +1156,7 @@ enum SlashAction {
     Check { scope: String },
     Test,
     Review,
+    Scan { url: String },
     Changes,
     Undo { back: bool },
     New,
@@ -1132,11 +1187,14 @@ fn parse_slash(line: &str) -> Option<SlashAction> {
         "fix" | "charge" | "go" => SlashAction::Fix {
             scope: parts.collect::<Vec<_>>().join(" "),
         },
-        "check" | "look" | "scan" => SlashAction::Check {
+        "check" | "look" => SlashAction::Check {
             scope: parts.collect::<Vec<_>>().join(" "),
         },
         "test" | "tests" => SlashAction::Test,
         "review" => SlashAction::Review,
+        "scan" => SlashAction::Scan {
+            url: parts.collect::<Vec<_>>().join(" "),
+        },
         "changes" | "diff" => SlashAction::Changes,
         "undo" | "fallback" | "back" => SlashAction::Undo { back: true },
         "redo" => SlashAction::Undo { back: false },
@@ -1198,6 +1256,19 @@ mod tests {
             Some(SlashAction::Color(Some("Violet".to_string())))
         );
         assert_eq!(parse_slash("/Steps 15"), Some(SlashAction::Steps(Some(15))));
+        // /scan takes a web address and is its own command, not an alias for /check.
+        assert_eq!(
+            parse_slash("/scan https://example.com"),
+            Some(SlashAction::Scan {
+                url: "https://example.com".to_string()
+            })
+        );
+        assert_eq!(
+            parse_slash("/check"),
+            Some(SlashAction::Check {
+                scope: String::new()
+            })
+        );
         assert_eq!(
             parse_slash("/Restore snap-1 YES"),
             Some(SlashAction::Restore {

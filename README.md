@@ -101,6 +101,7 @@ In the chat screen:
 | `/check` | Find problems, change nothing |
 | `/test` | Run your project's tests, without the AI |
 | `/review` | Review your own uncommitted change |
+| `/scan URL` | Scan a live website you are allowed to test |
 | `/changes` | Show what the last job changed |
 | `/undo`, `/redo` | Put it back, or bring it back again |
 | `/ask`, `/auto`, `/read` | Ask first, do not ask, or only look |
