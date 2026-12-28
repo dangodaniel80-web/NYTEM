@@ -262,6 +262,12 @@ nytem scan https://example.com --report findings.md
 
 The report has the site, when it ran, a summary of how many findings at each risk, then every finding grouped by risk with where it is, why it matters and the fix. It is written even when the scan exits 1, so you keep it.
 
+The format follows the file name: `.md` writes Markdown, `.html` writes a styled page. For a client-ready PDF, write an `.html` report, open it in a browser, and Print → Save as PDF.
+
+```bash
+nytem scan https://example.com --report report.html
+```
+
 In the chat screen (`nytem`), the same scan is `/scan <url>`. It lists the findings on screen; for a report file use `nytem scan ... --report` from the command line.
 
 - Nytem is a **defensive** agent here: it only reads what the site already serves. It never sends attack payloads, logs in, guesses paths or tries to break in, so it cannot change or damage the site.

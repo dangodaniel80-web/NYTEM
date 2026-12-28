@@ -210,6 +210,10 @@ try:
     run(["scan", url, "--yes", "--report", report_path], root)
     report_text = open(report_path).read() if os.path.exists(report_path) else ""
     check("scan writes a report file", "# Security scan report" in report_text, report_text[:200])
+    html_path = os.path.join(root, "scan-report.html")
+    run(["scan", url, "--yes", "--report", html_path], root)
+    html_text = open(html_path).read() if os.path.exists(html_path) else ""
+    check("scan writes an HTML report for .html", html_text.startswith("<!doctype html>"), html_text[:80])
 finally:
     bad.shutdown()
 

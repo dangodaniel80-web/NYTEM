@@ -756,13 +756,25 @@ fn run_scan(url: &str, yes: bool, report: Option<&Path>) -> Result<()> {
     }
 
     // The full report is written whatever the result, so it is kept even when the scan exits 1.
+    // A path ending in .html gets a styled HTML page (open it and Print to PDF); else Markdown.
     if let Some(path) = report {
         let when = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
-        let text = scan::report(url, &when, &findings);
+        let is_html = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let text = if is_html {
+            scan::report_html(url, &when, &findings)
+        } else {
+            scan::report(url, &when, &findings)
+        };
         std::fs::write(path, text)
             .with_context(|| format!("could not write the report to {}", path.display()))?;
         println!();
         println!("Report written to {}", path.display());
+        if is_html {
+            println!("Open it in a browser, then Print and choose Save as PDF.");
+        }
     }
 
     if high_or_medium > 0 {

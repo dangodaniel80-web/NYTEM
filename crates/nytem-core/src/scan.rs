@@ -190,6 +190,96 @@ pub fn report(url: &str, when: &str, findings: &[Finding]) -> String {
     out
 }
 
+/// Escapes the five characters that matter in HTML text, so a finding cannot break the page.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// A full HTML report of a scan, styled to print cleanly to PDF from a browser. Same content as
+/// the Markdown report: the site, when it ran, a summary, then every finding grouped by risk.
+pub fn report_html(url: &str, when: &str, findings: &[Finding]) -> String {
+    let (high, medium, low) = counts(findings);
+    let mut body = String::new();
+    if findings.is_empty() {
+        body.push_str("<section><h2>No findings</h2><p>This scan found no loopholes in what it checks (security headers, cookies, TLS, version disclosure, directory listing, mixed content, and a few exposed paths).</p></section>");
+    } else {
+        for (risk, heading, class) in [
+            (Risk::High, "High risk", "high"),
+            (Risk::Medium, "Medium risk", "medium"),
+            (Risk::Low, "Low risk", "low"),
+        ] {
+            let group: Vec<&Finding> = findings.iter().filter(|f| f.risk == risk).collect();
+            if group.is_empty() {
+                continue;
+            }
+            body.push_str(&format!("<h2>{heading}</h2>"));
+            for finding in group {
+                body.push_str(&format!(
+                    "<section class=\"finding {class}\">\
+                     <h3><span class=\"badge\">{badge}</span> {what}</h3>\
+                     <p><strong>Where:</strong> {at}</p>\
+                     <p><strong>Why it matters:</strong> {why}</p>\
+                     <p><strong>Fix:</strong> {fix}</p></section>",
+                    badge = finding.risk.word(),
+                    what = escape(&finding.what),
+                    at = escape(&finding.at),
+                    why = escape(&finding.why),
+                    fix = escape(&finding.fix),
+                ));
+            }
+        }
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>Security scan report — {url_attr}</title>\n<style>\n\
+         :root {{ color-scheme: light; }}\n\
+         body {{ font: 15px/1.6 -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; \
+         color: #1a1a1a; max-width: 50rem; margin: 2rem auto; padding: 0 1.25rem; }}\n\
+         h1 {{ font-size: 1.7rem; margin-bottom: 0.25rem; }}\n\
+         h2 {{ margin-top: 2rem; border-bottom: 2px solid #eee; padding-bottom: 0.3rem; }}\n\
+         .meta {{ color: #444; }}\n\
+         .note {{ background: #f6f8fa; border: 1px solid #e3e6ea; border-radius: 8px; \
+         padding: 0.75rem 1rem; color: #333; }}\n\
+         .finding {{ border: 1px solid #e3e6ea; border-left-width: 5px; border-radius: 8px; \
+         padding: 0.6rem 1rem; margin: 0.75rem 0; }}\n\
+         .finding h3 {{ margin: 0.3rem 0 0.6rem; font-size: 1.05rem; }}\n\
+         .finding p {{ margin: 0.25rem 0; }}\n\
+         .finding.high {{ border-left-color: #c0392b; }}\n\
+         .finding.medium {{ border-left-color: #e67e22; }}\n\
+         .finding.low {{ border-left-color: #7f8c8d; }}\n\
+         .badge {{ font-size: 0.7rem; font-weight: 700; text-transform: uppercase; \
+         letter-spacing: 0.03em; padding: 0.1rem 0.45rem; border-radius: 999px; color: #fff; \
+         vertical-align: middle; }}\n\
+         .high .badge {{ background: #c0392b; }}\n\
+         .medium .badge {{ background: #e67e22; }}\n\
+         .low .badge {{ background: #7f8c8d; }}\n\
+         footer {{ margin-top: 2rem; color: #666; font-size: 0.9rem; \
+         border-top: 1px solid #eee; padding-top: 0.75rem; }}\n\
+         @media print {{ body {{ margin: 0; max-width: none; }} .finding {{ break-inside: avoid; }} }}\n\
+         </style>\n</head>\n<body>\n\
+         <h1>Security scan report</h1>\n\
+         <p class=\"meta\"><strong>Site:</strong> {url_text}<br>\
+         <strong>Scanned:</strong> {when}<br>\
+         <strong>Findings:</strong> {total} ({high} high, {medium} medium, {low} low)</p>\n\
+         <p class=\"note\">This is a defensive scan. Nytem sent only ordinary GET requests to pages \
+         the site already serves. It did not send attacks, log in, or try to break in. It reports \
+         what a visitor can already see, so it cannot prove the whole site is safe. For deeper, \
+         attack-style testing, use a dedicated scanner such as OWASP ZAP.</p>\n\
+         {body}\n\
+         <footer>Fix each finding in the site's own code or server settings, then scan again to \
+         confirm it is gone.</footer>\n</body>\n</html>\n",
+        url_attr = escape(url),
+        url_text = escape(url),
+        when = escape(when),
+        total = findings.len(),
+    )
+}
+
 /// The scheme and host of a URL, and the URL put back together without a path.
 #[derive(Debug, Clone)]
 struct Origin {
@@ -721,5 +811,25 @@ mod tests {
         let md = report("https://good.example", "2026-12-28", &[]);
         assert!(md.contains("## No findings"));
         assert!(md.contains("0 high, 0 medium, 0 low"));
+    }
+
+    #[test]
+    fn the_html_report_is_a_page_and_escapes_findings() {
+        let findings = vec![Finding {
+            risk: Risk::Medium,
+            at: "https://x.example".into(),
+            what: "Nothing stops the site being framed".into(),
+            why: "clickjacking <script>".into(),
+            fix: "Add X-Frame-Options & frame-ancestors".into(),
+        }];
+        let html = report_html("https://x.example", "2026-12-28", &findings);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("<title>Security scan report"));
+        assert!(
+            html.contains("1 high, 0 medium, 1 low") || html.contains("0 high, 1 medium, 0 low")
+        );
+        // Angle brackets and ampersands in a finding are escaped, not left as live markup.
+        assert!(html.contains("clickjacking &lt;script&gt;"));
+        assert!(html.contains("X-Frame-Options &amp; frame-ancestors"));
     }
 }

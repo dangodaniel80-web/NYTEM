@@ -145,6 +145,12 @@ nytem scan https://example.com --report
 
 That writes `nytem-scan-report.md` (or the path you give) with a summary and every finding grouped by risk.
 
+For a client-ready **PDF**, give the report an `.html` name, open it in your browser, and Print → Save as PDF:
+
+```bash
+nytem scan https://example.com --report report.html
+```
+
 Nytem is a **defensive** agent here. It only sends ordinary GET requests to pages the site already serves. It never sends attacks, logs in, or tries to break in, so it cannot damage the site. It looks and reports; you do the fixing.
 
 Only scan a site you own or have permission to test. For deeper, attack-style testing, use a dedicated scanner such as OWASP ZAP.
