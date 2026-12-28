@@ -153,7 +153,11 @@ nytem scan https://example.com --report report.html
 
 Nytem is a **defensive** agent here. It only sends ordinary GET requests to pages the site already serves. It never sends attacks, logs in, or tries to break in, so it cannot damage the site. It looks and reports; you do the fixing.
 
-Only scan a site you own or have permission to test. For deeper, attack-style testing, use a dedicated scanner such as OWASP ZAP.
+Only scan a site you own or have permission to test. For deeper, attack-style testing, use a dedicated scanner such as OWASP ZAP — then fold its JSON report into Nytem's for one combined write-up:
+
+```bash
+nytem scan https://example.com --zap zap.json --report report.html
+```
 
 ## Use it in your editor
 

@@ -214,6 +214,12 @@ try:
     run(["scan", url, "--yes", "--report", html_path], root)
     html_text = open(html_path).read() if os.path.exists(html_path) else ""
     check("scan writes an HTML report for .html", html_text.startswith("<!doctype html>"), html_text[:80])
+    zap_path = os.path.join(root, "zap.json")
+    open(zap_path, "w").write('{"site":[{"@name":"s","alerts":[{"alert":"SQL Injection","riskcode":"3","desc":"<p>d</p>","solution":"<p>s</p>","instances":[{"uri":"u"}]}]}]}')
+    combined = os.path.join(root, "combined.md")
+    run(["scan", url, "--yes", "--zap", zap_path, "--report", combined], root)
+    combined_text = open(combined).read() if os.path.exists(combined) else ""
+    check("scan folds in a ZAP report", "(ZAP) SQL Injection" in combined_text and "combines two scans" in combined_text, combined_text[:200])
 finally:
     bad.shutdown()
 

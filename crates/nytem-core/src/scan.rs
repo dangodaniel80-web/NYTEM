@@ -157,12 +157,21 @@ pub fn report(url: &str, when: &str, findings: &[Finding]) -> String {
         "- **Findings:** {} ({high} high, {medium} medium, {low} low)\n\n",
         findings.len()
     ));
-    out.push_str(
-        "This is a defensive scan. Nytem sent only ordinary GET requests to pages the site \
-         already serves. It did not send attacks, log in, or try to break in. It reports what a \
-         visitor can already see, so it cannot prove the whole site is safe. For deeper, \
-         attack-style testing, use a dedicated scanner such as OWASP ZAP.\n\n",
-    );
+    if has_zap(findings) {
+        out.push_str(
+            "This report combines two scans. Findings marked (ZAP) come from an OWASP ZAP active \
+             scan, which tests the site by sending requests to it. The rest come from Nytem's \
+             defensive scan, which only reads what the site already serves. Together they cover \
+             more than either alone, but still cannot prove the whole site is safe.\n\n",
+        );
+    } else {
+        out.push_str(
+            "This is a defensive scan. Nytem sent only ordinary GET requests to pages the site \
+             already serves. It did not send attacks, log in, or try to break in. It reports what \
+             a visitor can already see, so it cannot prove the whole site is safe. For deeper, \
+             attack-style testing, use a dedicated scanner such as OWASP ZAP.\n\n",
+        );
+    }
 
     if findings.is_empty() {
         out.push_str("## No findings\n\nThis scan found no loopholes in what it checks (security headers, cookies, TLS, version disclosure, directory listing, mixed content, and a few exposed paths).\n");
@@ -233,6 +242,17 @@ pub fn report_html(url: &str, when: &str, findings: &[Finding]) -> String {
             }
         }
     }
+    let note = if has_zap(findings) {
+        "This report combines two scans. Findings marked (ZAP) come from an OWASP ZAP active scan, \
+         which tests the site by sending requests to it. The rest come from Nytem's defensive scan, \
+         which only reads what the site already serves. Together they cover more than either alone, \
+         but still cannot prove the whole site is safe."
+    } else {
+        "This is a defensive scan. Nytem sent only ordinary GET requests to pages the site already \
+         serves. It did not send attacks, log in, or try to break in. It reports what a visitor can \
+         already see, so it cannot prove the whole site is safe. For deeper, attack-style testing, \
+         use a dedicated scanner such as OWASP ZAP."
+    };
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -266,18 +286,104 @@ pub fn report_html(url: &str, when: &str, findings: &[Finding]) -> String {
          <p class=\"meta\"><strong>Site:</strong> {url_text}<br>\
          <strong>Scanned:</strong> {when}<br>\
          <strong>Findings:</strong> {total} ({high} high, {medium} medium, {low} low)</p>\n\
-         <p class=\"note\">This is a defensive scan. Nytem sent only ordinary GET requests to pages \
-         the site already serves. It did not send attacks, log in, or try to break in. It reports \
-         what a visitor can already see, so it cannot prove the whole site is safe. For deeper, \
-         attack-style testing, use a dedicated scanner such as OWASP ZAP.</p>\n\
+         <p class=\"note\">{note}</p>\n\
          {body}\n\
          <footer>Fix each finding in the site's own code or server settings, then scan again to \
          confirm it is gone.</footer>\n</body>\n</html>\n",
         url_attr = escape(url),
         url_text = escape(url),
         when = escape(when),
+        note = note,
         total = findings.len(),
     )
+}
+
+/// Reads an OWASP ZAP JSON report and turns its alerts into findings, so a Nytem scan and a ZAP
+/// scan can be shown in one report. ZAP does the active testing Nytem does not; its findings are
+/// marked "(ZAP)" so the reader can see which tool found each. ZAP's risk codes map 3->high,
+/// 2->medium, and lower (low and informational) to low.
+pub fn parse_zap(json: &str) -> Result<Vec<Finding>, String> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("could not read the ZAP report as JSON: {e}"))?;
+    let sites = value
+        .get("site")
+        .and_then(|s| s.as_array())
+        .ok_or("this does not look like a ZAP JSON report (it has no \"site\" list).")?;
+    let mut out = Vec::new();
+    for site in sites {
+        let site_name = site.get("@name").and_then(|v| v.as_str()).unwrap_or("");
+        let alerts = site.get("alerts").and_then(|a| a.as_array());
+        for alert in alerts.into_iter().flatten() {
+            let name = alert
+                .get("alert")
+                .or_else(|| alert.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Finding");
+            let risk = match alert.get("riskcode").and_then(|v| v.as_str()) {
+                Some("3") => Risk::High,
+                Some("2") => Risk::Medium,
+                _ => Risk::Low,
+            };
+            let at = alert
+                .get("instances")
+                .and_then(|i| i.as_array())
+                .and_then(|a| a.first())
+                .and_then(|inst| inst.get("uri"))
+                .and_then(|v| v.as_str())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(site_name)
+                .to_string();
+            let why = clean_html(alert.get("desc").and_then(|v| v.as_str()).unwrap_or(""));
+            let fix = clean_html(alert.get("solution").and_then(|v| v.as_str()).unwrap_or(""));
+            out.push(Finding {
+                risk,
+                at,
+                what: format!("(ZAP) {name}"),
+                why: if why.is_empty() {
+                    "See the ZAP report for details.".to_string()
+                } else {
+                    why
+                },
+                fix: if fix.is_empty() {
+                    "See the ZAP report for the fix.".to_string()
+                } else {
+                    fix
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any finding came from ZAP, so the report can say the scan was more than passive.
+fn has_zap(findings: &[Finding]) -> bool {
+    findings.iter().any(|f| f.what.starts_with("(ZAP)"))
+}
+
+/// Strips HTML tags and squeezes whitespace, then shortens, so ZAP's HTML descriptions read as
+/// plain text in the report.
+fn clean_html(html: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    let text = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > 300 {
+        let cut: String = joined.chars().take(300).collect();
+        format!("{cut}...")
+    } else {
+        joined
+    }
 }
 
 /// The scheme and host of a URL, and the URL put back together without a path.
@@ -811,6 +917,43 @@ mod tests {
         let md = report("https://good.example", "2026-12-28", &[]);
         assert!(md.contains("## No findings"));
         assert!(md.contains("0 high, 0 medium, 0 low"));
+    }
+
+    #[test]
+    fn zap_alerts_become_findings_and_are_marked() {
+        let json = r#"{
+            "site": [{
+                "@name": "https://x.example",
+                "alerts": [
+                    {"alert": "SQL Injection", "riskcode": "3",
+                     "desc": "<p>SQL injection may be possible.</p>",
+                     "solution": "<p>Use parameterised queries.</p>",
+                     "instances": [{"uri": "https://x.example/login"}]},
+                    {"name": "X-Content-Type-Options Header Missing", "riskcode": "1",
+                     "desc": "<p>The header is not set.</p>", "solution": "<p>Set it.</p>"}
+                ]
+            }]
+        }"#;
+        let found = parse_zap(json).unwrap();
+        assert_eq!(found.len(), 2);
+        let sqli = found
+            .iter()
+            .find(|f| f.what.contains("SQL Injection"))
+            .unwrap();
+        assert_eq!(sqli.risk, Risk::High);
+        assert!(sqli.what.starts_with("(ZAP)"));
+        assert_eq!(sqli.at, "https://x.example/login");
+        // HTML is stripped from ZAP's description.
+        assert_eq!(sqli.why, "SQL injection may be possible.");
+        // A combined report says both scans ran.
+        let md = report("https://x.example", "2026-12-28", &found);
+        assert!(md.contains("combines two scans"));
+    }
+
+    #[test]
+    fn a_bad_zap_file_is_refused() {
+        assert!(parse_zap("not json").is_err());
+        assert!(parse_zap(r#"{"nope": true}"#).is_err());
     }
 
     #[test]

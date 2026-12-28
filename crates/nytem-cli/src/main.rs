@@ -218,6 +218,9 @@ enum Command {
         /// Write a full report to a file. With no path, writes nytem-scan-report.md.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "nytem-scan-report.md")]
         report: Option<PathBuf>,
+        /// Fold in an OWASP ZAP JSON report, so both scans appear in one report.
+        #[arg(long, value_name = "FILE")]
+        zap: Option<PathBuf>,
     },
 
     /// Look for missing or very new packages in a dependency file
@@ -380,7 +383,12 @@ fn main() -> Result<()> {
         Command::CheckDeps { file } => check_deps(&file),
         Command::Checks { root } => run_checks(&root),
         Command::Rules { root } => run_rules(&root),
-        Command::Scan { url, yes, report } => run_scan(&url, yes, report.as_deref()),
+        Command::Scan {
+            url,
+            yes,
+            report,
+            zap,
+        } => run_scan(&url, yes, report.as_deref(), zap.as_deref()),
         Command::Run { steps } => run_steps(&steps),
         Command::Review { root } => run_review(&root),
         Command::Agent {
@@ -708,7 +716,7 @@ fn run_rules(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_scan(url: &str, yes: bool, report: Option<&Path>) -> Result<()> {
+fn run_scan(url: &str, yes: bool, report: Option<&Path>, zap: Option<&Path>) -> Result<()> {
     use nytem_core::scan::{self, Risk};
     use std::io::{IsTerminal, Write};
 
@@ -731,7 +739,17 @@ fn run_scan(url: &str, yes: bool, report: Option<&Path>) -> Result<()> {
     std::env::set_var("NYTEM_SCAN_URL", url);
     let fetch = scan::HttpFetch::new().map_err(|e| anyhow::anyhow!(e))?;
     println!("Scanning {url} (safe GET requests only)...");
-    let findings = scan::scan_site(&fetch, url).map_err(|e| anyhow::anyhow!(e))?;
+    let mut findings = scan::scan_site(&fetch, url).map_err(|e| anyhow::anyhow!(e))?;
+
+    // Fold in an OWASP ZAP report, if given, so both scans appear in one report.
+    if let Some(path) = zap {
+        let json = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read the ZAP report {}", path.display()))?;
+        let from_zap = scan::parse_zap(&json).map_err(|e| anyhow::anyhow!(e))?;
+        println!("Added {} finding(s) from the ZAP report.", from_zap.len());
+        findings.extend(from_zap);
+        findings.sort_by(|a, b| a.risk.cmp(&b.risk).then(a.what.cmp(&b.what)));
+    }
 
     let high_or_medium = findings
         .iter()
