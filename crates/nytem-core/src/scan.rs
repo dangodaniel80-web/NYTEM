@@ -1,0 +1,630 @@
+//! A safe security scan of a live website you own or are allowed to test.
+//!
+//! Nytem acts as a security reviewer, not an attacker. It sends ordinary GET requests to pages
+//! the site already serves and reads what comes back: the response headers, the cookies, the
+//! HTML, and a few well-known paths that should not be public. From that it reports loopholes a
+//! visitor could already see, each with why it matters and how to fix it.
+//!
+//! It never does the things an attacker does: no injection payloads, no login or path guessing,
+//! no fuzzing, no form posting. Every request is a plain GET to the site's own host, so the scan
+//! cannot break in or change anything. A check proves only what it can see from outside.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// How much one finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    /// Something a visitor can already reach that exposes code, secrets or the whole site.
+    High,
+    /// A missing protection that makes a known attack easier.
+    Medium,
+    /// Worth tidying, but not a hole by itself.
+    Low,
+}
+
+impl Risk {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Risk::High => "high",
+            Risk::Medium => "medium",
+            Risk::Low => "low",
+        }
+    }
+}
+
+/// One thing the scan saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub risk: Risk,
+    /// Where it was seen, such as the page or the path.
+    pub at: String,
+    /// What it is, in a few words.
+    pub what: String,
+    /// Why it matters: what someone could do with it.
+    pub why: String,
+    /// The smallest honest fix.
+    pub fix: String,
+}
+
+/// One response the scan read.
+#[derive(Debug, Clone, Default)]
+pub struct Response {
+    pub status: u16,
+    /// Header names in lower case, with their values. A header can appear more than once.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    /// The address the response came from, after redirects were followed.
+    pub final_url: String,
+}
+
+impl Response {
+    /// The first value of a header, by its lower-case name.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.headers.iter().any(|(n, _)| n == name)
+    }
+
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Something that can fetch a URL. The real one uses the network; tests use a fake one.
+pub trait Fetch {
+    /// A GET of `url`, following redirects that stay on the same host. `None` when nothing could
+    /// be read (the host did not answer).
+    fn get(&self, url: &str) -> Option<Response>;
+}
+
+/// The paths a well-run site should not serve. Each is a plain GET; a 200 that looks like the
+/// real thing is a finding. The list is short and fixed: the scan does not guess or crawl.
+const EXPOSED: &[(&str, &str, &str)] = &[
+    (
+        "/.git/HEAD",
+        "ref:",
+        "The site's Git repository is downloadable, so anyone can get the full source and its history.",
+    ),
+    (
+        "/.git/config",
+        "[core]",
+        "The site's Git repository is downloadable, so anyone can get the full source and its history.",
+    ),
+    (
+        "/.env",
+        "=",
+        "The environment file is downloadable, and these files usually hold keys, passwords and database details.",
+    ),
+];
+
+/// Scans the site at `base`. `base` must be an http or https URL. The report is ordered from the
+/// highest risk down.
+pub fn scan_site(fetch: &dyn Fetch, base: &str) -> Result<Vec<Finding>, String> {
+    let origin = Origin::parse(base)?;
+    let main = fetch
+        .get(&origin.url)
+        .ok_or_else(|| format!("{} did not answer.", origin.host))?;
+    let seen = Origin::parse(&main.final_url).unwrap_or_else(|_| origin.clone());
+
+    let mut findings = Vec::new();
+    transport(&seen, &main, &mut findings);
+    headers(&seen, &main, &mut findings);
+    cookies(&seen, &main, &mut findings);
+    disclosure(&main, &mut findings);
+    listing(&seen, &main, &mut findings);
+    mixed_content(&seen, &main, &mut findings);
+    exposed(fetch, &seen, &mut findings);
+
+    findings.sort_by(|a, b| a.risk.cmp(&b.risk).then(a.what.cmp(&b.what)));
+    Ok(findings)
+}
+
+/// The scheme and host of a URL, and the URL put back together without a path.
+#[derive(Debug, Clone)]
+struct Origin {
+    https: bool,
+    host: String,
+    /// scheme://host[:port]
+    root: String,
+    /// The full URL as given, trimmed.
+    url: String,
+}
+
+impl Origin {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let (scheme, rest) = raw
+            .split_once("://")
+            .ok_or("The address must start with http:// or https://.")?;
+        let https = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => false,
+            other => {
+                return Err(format!(
+                    "{other}:// is not a web address. Use http or https."
+                ))
+            }
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err("The address has no host.".to_string());
+        }
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority)
+            .to_ascii_lowercase();
+        Ok(Self {
+            https,
+            host,
+            root: format!("{scheme}://{authority}"),
+            url: raw.to_string(),
+        })
+    }
+}
+
+fn add(findings: &mut Vec<Finding>, risk: Risk, at: &str, what: &str, why: &str, fix: &str) {
+    findings.push(Finding {
+        risk,
+        at: at.to_string(),
+        what: what.to_string(),
+        why: why.to_string(),
+        fix: fix.to_string(),
+    });
+}
+
+fn transport(seen: &Origin, main: &Response, findings: &mut Vec<Finding>) {
+    if !seen.https {
+        add(
+            findings,
+            Risk::High,
+            &seen.url,
+            "Served over HTTP, not HTTPS",
+            "Anyone on the same network can read or change what visitors send and receive, including passwords.",
+            "Serve the site over HTTPS and redirect every HTTP request to it.",
+        );
+        return;
+    }
+    if !main.has("strict-transport-security") {
+        add(
+            findings,
+            Risk::Medium,
+            &seen.root,
+            "No HSTS header",
+            "A visitor's first request can be pushed back to HTTP and read on the way.",
+            "Send Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+        );
+    }
+}
+
+fn headers(seen: &Origin, main: &Response, findings: &mut Vec<Finding>) {
+    let csp = main.header("content-security-policy").unwrap_or("");
+    if csp.is_empty() {
+        add(
+            findings,
+            Risk::Medium,
+            &seen.root,
+            "No Content-Security-Policy",
+            "If any script is injected into a page, the browser will run it; a policy is the main defence against that.",
+            "Add a Content-Security-Policy header that lists the sources the pages may load.",
+        );
+    }
+    let frame_safe = main.has("x-frame-options") || csp.contains("frame-ancestors");
+    if !frame_safe {
+        add(
+            findings,
+            Risk::Medium,
+            &seen.root,
+            "Nothing stops the site being framed",
+            "The page can be loaded invisibly inside another site and clicks tricked out of visitors (clickjacking).",
+            "Add X-Frame-Options: DENY, or frame-ancestors in the Content-Security-Policy.",
+        );
+    }
+    if main
+        .header("x-content-type-options")
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+        != Some("nosniff")
+    {
+        add(
+            findings,
+            Risk::Low,
+            &seen.root,
+            "No X-Content-Type-Options: nosniff",
+            "The browser may guess a file's type and run an upload as a script.",
+            "Send X-Content-Type-Options: nosniff.",
+        );
+    }
+    if !main.has("referrer-policy") {
+        add(
+            findings,
+            Risk::Low,
+            &seen.root,
+            "No Referrer-Policy",
+            "Full page addresses, which can hold private tokens, are sent to other sites visitors click to.",
+            "Send Referrer-Policy: no-referrer or strict-origin-when-cross-origin.",
+        );
+    }
+}
+
+fn cookies(seen: &Origin, main: &Response, findings: &mut Vec<Finding>) {
+    for cookie in main.all("set-cookie") {
+        let name = cookie.split('=').next().unwrap_or("a cookie").trim();
+        let lower = cookie.to_ascii_lowercase();
+        let flags = |has: bool, flag: &'static str, risk: Risk, why: &str, fix: &str| {
+            (!has).then(|| (flag, risk, why.to_string(), fix.to_string()))
+        };
+        let checks = [
+            flags(
+                !seen.https || lower.contains("secure"),
+                "Secure",
+                Risk::Medium,
+                "The cookie is sent over plain HTTP too, where it can be read off the network.",
+                "add the Secure flag",
+            ),
+            flags(
+                lower.contains("httponly"),
+                "HttpOnly",
+                Risk::Medium,
+                "Injected JavaScript can read the cookie; for a session cookie that means a stolen login.",
+                "add the HttpOnly flag",
+            ),
+            flags(
+                lower.contains("samesite"),
+                "SameSite",
+                Risk::Low,
+                "The cookie rides along on requests from other sites, which helps cross-site request forgery.",
+                "add SameSite=Lax or SameSite=Strict",
+            ),
+        ];
+        for (flag, risk, why, fix) in checks.into_iter().flatten() {
+            add(
+                findings,
+                risk,
+                &seen.root,
+                &format!("Cookie {name} has no {flag} flag"),
+                &why,
+                &format!("On the Set-Cookie header for {name}, {fix}."),
+            );
+        }
+    }
+}
+
+fn disclosure(main: &Response, findings: &mut Vec<Finding>) {
+    let version = version_regex();
+    for (header, label) in [("server", "Server"), ("x-powered-by", "X-Powered-By")] {
+        if let Some(value) = main.header(header) {
+            let tells_version = header == "x-powered-by" || version.is_match(value);
+            if tells_version && !value.trim().is_empty() {
+                add(
+                    findings,
+                    Risk::Low,
+                    &format!("{label}: {value}"),
+                    "The server names its software and version",
+                    "It tells an attacker exactly which known weaknesses to try.",
+                    &format!("Remove or shorten the {label} header so it gives no version."),
+                );
+            }
+        }
+    }
+}
+
+fn listing(seen: &Origin, main: &Response, findings: &mut Vec<Finding>) {
+    let body = &main.body;
+    if body.contains("Index of /") && body.to_ascii_lowercase().contains("<title>index of") {
+        add(
+            findings,
+            Risk::Medium,
+            &seen.url,
+            "Directory listing is on",
+            "The server lists every file in the folder, so hidden or forgotten files can be found and downloaded.",
+            "Turn off automatic directory listing (for example Options -Indexes on Apache).",
+        );
+    }
+}
+
+fn mixed_content(seen: &Origin, main: &Response, findings: &mut Vec<Finding>) {
+    if seen.https && mixed_regex().is_match(&main.body) {
+        add(
+            findings,
+            Risk::Medium,
+            &seen.url,
+            "HTTPS page loads something over HTTP",
+            "The plain-HTTP parts can be read or swapped on the network, which can undo the HTTPS on the whole page.",
+            "Load every script, style and image over https.",
+        );
+    }
+}
+
+fn exposed(fetch: &dyn Fetch, seen: &Origin, findings: &mut Vec<Finding>) {
+    for (path, looks_like, why) in EXPOSED {
+        let url = format!("{}{path}", seen.root);
+        let Some(response) = fetch.get(&url) else {
+            continue;
+        };
+        if response.status == 200 && response.body.contains(looks_like) {
+            add(
+                findings,
+                Risk::High,
+                &url,
+                &format!("{path} is public"),
+                why,
+                &format!("Stop the web server from serving {path} (deny it, or move it out of the web root)."),
+            );
+        }
+    }
+}
+
+fn version_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\d+\.\d+").unwrap())
+}
+
+fn mixed_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)(?:src|href)\s*=\s*["']http://|url\(\s*http://"#).unwrap())
+}
+
+/// The real fetcher: it uses the network. Refused in local-only mode, because scanning a site
+/// means talking to it.
+pub struct HttpFetch {
+    agent: ureq::Agent,
+}
+
+/// At most this many redirects are followed, and only while they stay on the first host.
+const MAX_HOPS: usize = 5;
+/// Named in the request so the site's own logs show who called. It names no person.
+const AGENT: &str = "nytem-scan/0.1 (+https://github.com/dangodaniel80-web/nytem)";
+
+impl HttpFetch {
+    pub fn new() -> Result<Self, String> {
+        if crate::model::local_only() {
+            return Err(
+                "Local-only mode is on, so no site is contacted. Turn it off (NYTEM_LOCAL_ONLY=0) to scan a site."
+                    .to_string(),
+            );
+        }
+        // Redirects are followed by hand, so the scan can stop at the first host and read the
+        // final address. A site on this computer is reached straight, not through a proxy.
+        let local = |url: &str| {
+            Origin::parse(url).is_ok_and(|o| {
+                matches!(o.host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+            })
+        };
+        let direct = std::env::var("NYTEM_SCAN_URL").as_deref().map(local) == Ok(true);
+        let mut builder = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent(AGENT)
+            .timeout_connect(Some(std::time::Duration::from_secs(20)))
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .tls_config(crate::deps::tls_from_env().map_err(|e| e.to_string())?);
+        if direct {
+            builder = builder.proxy(None);
+        }
+        Ok(Self {
+            agent: ureq::Agent::new_with_config(builder.build()),
+        })
+    }
+
+    fn once(&self, url: &str) -> Option<Response> {
+        let response = self.agent.get(url).call().ok()?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_ascii_lowercase(),
+                    value.to_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let body = response.into_body().read_to_string().unwrap_or_default();
+        Some(Response {
+            status,
+            headers,
+            body,
+            final_url: url.to_string(),
+        })
+    }
+}
+
+impl Fetch for HttpFetch {
+    fn get(&self, url: &str) -> Option<Response> {
+        let start = Origin::parse(url).ok()?;
+        let mut url = url.to_string();
+        for _ in 0..=MAX_HOPS {
+            let response = self.once(&url)?;
+            let redirect = (300..400).contains(&response.status);
+            let Some(next) = response.header("location").filter(|_| redirect) else {
+                return Some(response);
+            };
+            // A redirect off the first host is not followed: the scan stays on the site asked for.
+            let next = absolute(&url, next);
+            match Origin::parse(&next) {
+                Ok(to) if to.host == start.host => url = next,
+                _ => return Some(response),
+            }
+        }
+        self.once(&url)
+    }
+}
+
+/// Turns a redirect's Location into a full URL, whether it is absolute or a path.
+fn absolute(from: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    match Origin::parse(from) {
+        Ok(origin) if location.starts_with('/') => format!("{}{location}", origin.root),
+        Ok(origin) => format!("{}/{}", origin.root, location.trim_start_matches('/')),
+        Err(_) => location.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A fake site: a map from URL to the response it gives. A missing URL gives a 404.
+    struct Fake(HashMap<String, Response>);
+
+    impl Fake {
+        fn new() -> Self {
+            Fake(HashMap::new())
+        }
+        fn page(mut self, url: &str, response: Response) -> Self {
+            self.0.insert(url.to_string(), response);
+            self
+        }
+    }
+
+    impl Fetch for Fake {
+        fn get(&self, url: &str) -> Option<Response> {
+            Some(self.0.get(url).cloned().unwrap_or(Response {
+                status: 404,
+                final_url: url.to_string(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    fn page(url: &str, headers: &[(&str, &str)], body: &str) -> Response {
+        Response {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: body.to_string(),
+            final_url: url.to_string(),
+        }
+    }
+
+    /// Every header a careful HTTPS site sends, with a safe cookie.
+    fn safe_headers() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("strict-transport-security", "max-age=31536000"),
+            (
+                "content-security-policy",
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("set-cookie", "sid=abc; Secure; HttpOnly; SameSite=Lax"),
+        ]
+    }
+
+    fn ids(findings: &[Finding]) -> Vec<&str> {
+        findings.iter().map(|f| f.what.as_str()).collect()
+    }
+
+    #[test]
+    fn a_careful_https_site_has_no_findings() {
+        let url = "https://good.example";
+        let site = Fake::new().page(url, page(url, &safe_headers(), "<html>hi</html>"));
+        assert_eq!(scan_site(&site, url).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn plain_http_is_the_top_finding_and_stops_the_header_checks() {
+        let url = "http://plain.example";
+        let site = Fake::new().page(url, page(url, &[], "<html>hi</html>"));
+        let found = scan_site(&site, url).unwrap();
+        assert_eq!(found[0].risk, Risk::High);
+        assert!(found[0].what.contains("HTTP"));
+        // The HTTPS-only header checks do not pile on when the whole site is HTTP.
+        assert!(!ids(&found).iter().any(|w| w.contains("HSTS")));
+    }
+
+    #[test]
+    fn missing_headers_are_each_reported_once() {
+        let url = "https://bare.example";
+        let site = Fake::new().page(url, page(url, &[], "<html>hi</html>"));
+        let found = scan_site(&site, url).unwrap();
+        let what = ids(&found);
+        assert!(what.contains(&"No HSTS header"));
+        assert!(what.contains(&"No Content-Security-Policy"));
+        assert!(what.iter().any(|w| w.contains("framed")));
+        assert!(what.iter().any(|w| w.contains("nosniff")));
+        assert!(what.contains(&"No Referrer-Policy"));
+    }
+
+    #[test]
+    fn weak_cookie_flags_are_named_per_flag() {
+        let url = "https://c.example";
+        let headers = [("set-cookie", "sid=1")];
+        let site = Fake::new().page(url, page(url, &headers, ""));
+        let found = scan_site(&site, url).unwrap();
+        let what = ids(&found);
+        assert!(what
+            .iter()
+            .any(|w| w.contains("sid") && w.contains("Secure")));
+        assert!(what
+            .iter()
+            .any(|w| w.contains("sid") && w.contains("HttpOnly")));
+        assert!(what
+            .iter()
+            .any(|w| w.contains("sid") && w.contains("SameSite")));
+    }
+
+    #[test]
+    fn an_exposed_git_repo_is_high_risk() {
+        let url = "https://leak.example";
+        let site = Fake::new()
+            .page(url, page(url, &safe_headers(), "ok"))
+            .page(
+                "https://leak.example/.git/HEAD",
+                page("x", &[], "ref: refs/heads/main\n"),
+            );
+        let found = scan_site(&site, url).unwrap();
+        let git = found.iter().find(|f| f.at.contains("/.git/HEAD")).unwrap();
+        assert_eq!(git.risk, Risk::High);
+        // A path that only 404s is not reported.
+        assert!(!found.iter().any(|f| f.at.contains("/.env")));
+    }
+
+    #[test]
+    fn version_disclosure_and_mixed_content_are_seen() {
+        let url = "https://v.example";
+        let mut headers = safe_headers();
+        headers.push(("server", "Apache/2.4.49"));
+        let body = r#"<img src="http://cdn.example/x.png">"#;
+        let site = Fake::new().page(url, page(url, &headers, body));
+        let found = scan_site(&site, url).unwrap();
+        assert!(found.iter().any(|f| f.at.contains("Apache/2.4.49")));
+        assert!(ids(&found).iter().any(|w| w.contains("over HTTP")));
+    }
+
+    #[test]
+    fn a_redirect_to_https_is_scanned_as_https() {
+        // The fetcher followed http -> https, so final_url is https and HTTP is not flagged.
+        let asked = "http://up.example";
+        let site = Fake::new().page(
+            asked,
+            page("https://up.example", &safe_headers(), "<html>hi</html>"),
+        );
+        assert_eq!(scan_site(&site, asked).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn a_bad_address_is_refused() {
+        let site = Fake::new();
+        assert!(scan_site(&site, "ftp://x.example").is_err());
+        assert!(scan_site(&site, "not a url").is_err());
+    }
+}

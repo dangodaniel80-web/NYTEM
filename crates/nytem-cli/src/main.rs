@@ -203,6 +203,20 @@ enum Command {
         root: PathBuf,
     },
 
+    /// Scan a live website you are allowed to test for security loopholes
+    ///
+    /// Sends plain GET requests to pages the site already serves and reports headers, cookies,
+    /// exposed files and other things a visitor can see that an attacker could use. It never sends
+    /// attacks, logs in or tries to break in. Only scan a site you own or are allowed to test.
+    /// Exits 1 if anything high or medium risk is found.
+    Scan {
+        /// The site's address, such as https://example.com.
+        url: String,
+        /// Skip the "only scan a site you are allowed to test" question.
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Look for missing or very new packages in a dependency file
     ///
     /// Checks each name against its public registry. Exits 1 on a missing, invalid or unverifiable
@@ -363,6 +377,7 @@ fn main() -> Result<()> {
         Command::CheckDeps { file } => check_deps(&file),
         Command::Checks { root } => run_checks(&root),
         Command::Rules { root } => run_rules(&root),
+        Command::Scan { url, yes } => run_scan(&url, yes),
         Command::Run { steps } => run_steps(&steps),
         Command::Review { root } => run_review(&root),
         Command::Agent {
@@ -686,6 +701,58 @@ fn run_rules(root: &Path) -> Result<()> {
     }
     if !violations.is_empty() {
         bail!("{} rule violation(s) found", violations.len());
+    }
+    Ok(())
+}
+
+fn run_scan(url: &str, yes: bool) -> Result<()> {
+    use nytem_core::scan::{self, Risk};
+    use std::io::{IsTerminal, Write};
+
+    if !yes {
+        println!("Only scan a website you own, or one you are allowed to test.");
+        if std::io::stdin().is_terminal() {
+            print!("Are you allowed to test {url}? [y] yes   [n] no  ");
+            let _ = std::io::stdout().flush();
+            let ok = crate::chat::ask_key() == 'y';
+            println!();
+            if !ok {
+                bail!("Stopped. Only scan a site you are allowed to test.");
+            }
+        } else {
+            bail!("There is no keyboard to ask on. Add --yes only for a site you are allowed to test.");
+        }
+    }
+
+    // Lets the fetcher reach a site on this computer straight, not through a proxy.
+    std::env::set_var("NYTEM_SCAN_URL", url);
+    let fetch = scan::HttpFetch::new().map_err(|e| anyhow::anyhow!(e))?;
+    println!("Scanning {url} (safe GET requests only)...");
+    let findings = scan::scan_site(&fetch, url).map_err(|e| anyhow::anyhow!(e))?;
+
+    if findings.is_empty() {
+        println!();
+        println!("No loopholes found by this scan. It checks headers, cookies, TLS and a few");
+        println!("exposed paths only, so it cannot prove the whole site is safe.");
+        return Ok(());
+    }
+
+    let mut high_or_medium = 0;
+    for finding in &findings {
+        if matches!(finding.risk, Risk::High | Risk::Medium) {
+            high_or_medium += 1;
+        }
+        println!();
+        println!("[{}] {}", finding.risk.word(), finding.what);
+        println!("    where: {}", finding.at);
+        println!("    why:   {}", finding.why);
+        println!("    fix:   {}", finding.fix);
+    }
+    println!();
+    println!("Summary: {} finding(s).", findings.len());
+    println!("This scan only looks; fix each one in the site's own code or server settings.");
+    if high_or_medium > 0 {
+        bail!("{high_or_medium} high or medium finding(s).");
     }
     Ok(())
 }
