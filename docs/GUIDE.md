@@ -262,6 +262,24 @@ nytem scan https://example.com --report findings.md
 
 The report has the site, when it ran, a summary of how many findings at each risk, then every finding grouped by risk with where it is, why it matters and the fix. It is written even when the scan exits 1, so you keep it.
 
+The format follows the file name: `.md` writes Markdown, `.html` writes a styled page. For a client-ready PDF, write an `.html` report, open it in a browser, and Print → Save as PDF.
+
+```bash
+nytem scan https://example.com --report report.html
+```
+
+In the chat screen (`nytem`), the same scan is `/scan <url>`. It lists the findings on screen; for a report file use `nytem scan ... --report` from the command line.
+
+### Combine with OWASP ZAP
+
+Nytem's scan is passive: it finds configuration and exposure loopholes, not deep bugs like injection or broken auth, which need active testing. OWASP ZAP does that active testing. To put both in one report, run a ZAP scan, save its **JSON** report, then pass it to Nytem:
+
+```bash
+nytem scan https://example.com --zap zap.json --report report.html
+```
+
+Nytem folds ZAP's alerts in with its own findings and writes one report. ZAP's findings are marked `(ZAP)` so the reader can see which tool found each, and the report says it combines an active scan (ZAP) with Nytem's defensive scan. Nytem does not run ZAP for you; you run ZAP and give Nytem its report.
+
 - Nytem is a **defensive** agent here: it only reads what the site already serves. It never sends attack payloads, logs in, guesses paths or tries to break in, so it cannot change or damage the site.
 - Exit code 1 if any high or medium finding is seen.
 - It asks you to confirm you are allowed to test the site. Add `--yes` to skip the question (only for a site you are allowed to test).
