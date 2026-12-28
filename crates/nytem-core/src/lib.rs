@@ -23,6 +23,7 @@ pub mod rules;
 pub mod rules_review;
 pub mod runner;
 pub mod sandbox;
+pub mod scan;
 pub mod secrets;
 pub mod services;
 pub mod snapshot;

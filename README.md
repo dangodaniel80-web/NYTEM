@@ -126,6 +126,28 @@ nytem test
 
 Two small shops with bugs in them are in [`examples`](examples). [Corner Shop](examples/corner-shop) is a website in JavaScript that you can watch change while Nytem works. [Buggy Shop](examples/buggy-shop) is smaller.
 
+## Scan a live website
+
+Point Nytem at a website you own, or one you are allowed to test, and it lists the security loopholes a visitor can already see:
+
+```bash
+nytem scan https://example.com
+```
+
+It reports missing security headers, cookies without the right flags, old TLS, an exposed `.git` or `.env`, directory listing and more — each with where it is, why it matters, and the fix.
+
+For a full write-up you can keep or share, add `--report`:
+
+```bash
+nytem scan https://example.com --report
+```
+
+That writes `nytem-scan-report.md` (or the path you give) with a summary and every finding grouped by risk.
+
+Nytem is a **defensive** agent here. It only sends ordinary GET requests to pages the site already serves. It never sends attacks, logs in, or tries to break in, so it cannot damage the site. It looks and reports; you do the fixing.
+
+Only scan a site you own or have permission to test. For deeper, attack-style testing, use a dedicated scanner such as OWASP ZAP.
+
 ## Use it in your editor
 
 **In the terminal panel.** Open your project, open the terminal inside the editor, and type `nytem`:

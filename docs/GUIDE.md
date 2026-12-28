@@ -234,6 +234,40 @@ nytem check-deps Cargo.toml
 - Only package names are sent, and only to those three registries. Requests go one at a time, one per second.
 - Behind a proxy that inspects HTTPS, set `SSL_CERT_FILE` to a PEM bundle that includes the proxy's certificate. That file then replaces the built-in public roots.
 
+## Scan a live website
+
+`scan` checks a live website you own, or are allowed to test, for security loopholes a visitor can already see.
+
+```bash
+nytem scan https://example.com
+```
+
+It sends ordinary GET requests to pages the site already serves, then reports:
+
+- the site served over HTTP instead of HTTPS, and missing HSTS
+- missing security headers (Content-Security-Policy, clickjacking protection, `nosniff`, Referrer-Policy)
+- cookies without the Secure, HttpOnly or SameSite flags
+- a `Server` or `X-Powered-By` header that gives away the software version
+- directory listing left on, and HTTPS pages that load something over HTTP
+- an exposed `/.git/` repository or `/.env` file
+
+Each finding says where it is, why it matters, and the smallest fix. Findings are ranked high, medium, low.
+
+For a full write-up you can keep or share, add `--report`. With no path it writes `nytem-scan-report.md`; give a path to choose where.
+
+```bash
+nytem scan https://example.com --report
+nytem scan https://example.com --report findings.md
+```
+
+The report has the site, when it ran, a summary of how many findings at each risk, then every finding grouped by risk with where it is, why it matters and the fix. It is written even when the scan exits 1, so you keep it.
+
+- Nytem is a **defensive** agent here: it only reads what the site already serves. It never sends attack payloads, logs in, guesses paths or tries to break in, so it cannot change or damage the site.
+- Exit code 1 if any high or medium finding is seen.
+- It asks you to confirm you are allowed to test the site. Add `--yes` to skip the question (only for a site you are allowed to test).
+- In local-only mode (`--local-only` or `NYTEM_LOCAL_ONLY=1`) no site is contacted.
+- This scan checks what it can see from outside; it cannot prove the whole site is safe. For deeper, attack-style testing, use a dedicated scanner such as OWASP ZAP.
+
 ## Snapshots
 
 `snapshot` saves a copy of the working tree in `.nytem/snapshots/`. `restore <id>` shows what it would overwrite. Add `--yes` to make the changes. Restore deletes nothing except files the agent wrote after that snapshot, and only while they are unchanged; the preview lists them. `.env`, `.git` and `target/` are never copied, and snapshots are kept out of git.

@@ -184,6 +184,41 @@ open(os.path.join(hostile, "requirements.txt"), "w").write("\n")
 code, out = run(["check-deps", "requirements.txt"], hostile)
 check("a project .env cannot set anything else", "nope-planted" not in out, out)
 
+# The security scan reads a live site over plain GET. A tiny local server stands in for one.
+class _Bad(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        if self.path == "/.git/HEAD":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ref: refs/heads/main\n")
+            return
+        self.send_response(200)
+        self.send_header("Set-Cookie", "sid=1")
+        self.end_headers()
+        self.wfile.write(b"<html>hi</html>")
+
+bad = http.server.HTTPServer(("127.0.0.1", 0), _Bad)
+threading.Thread(target=bad.serve_forever, daemon=True).start()
+try:
+    url = "http://127.0.0.1:%d" % bad.server_address[1]
+    code, out = run(["scan", url, "--yes"], root)
+    check("scan finds an exposed .git repo", "/.git/HEAD is public" in out, out)
+    check("scan fails when it finds high or medium risks", code == 1, out)
+    report_path = os.path.join(root, "scan-report.md")
+    run(["scan", url, "--yes", "--report", report_path], root)
+    report_text = open(report_path).read() if os.path.exists(report_path) else ""
+    check("scan writes a report file", "# Security scan report" in report_text, report_text[:200])
+finally:
+    bad.shutdown()
+
+code, out = run(["scan", "not-a-web-address", "--yes"], root)
+check("scan refuses a bad address", code == 1 and "http" in out.lower(), out)
+
+code, out = run(["scan", "http://127.0.0.1:1"], root)
+check("scan asks before running without --yes", code == 1 and "allowed to test" in out, out)
+
 window = subprocess.Popen([BIN, "window", "--no-open", "--root", root], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
 timer = threading.Timer(30, window.kill)  # so a window that never prints its link cannot hang this
 timer.start()
