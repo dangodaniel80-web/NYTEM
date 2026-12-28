@@ -131,6 +131,65 @@ pub fn scan_site(fetch: &dyn Fetch, base: &str) -> Result<Vec<Finding>, String> 
     Ok(findings)
 }
 
+/// Counts of findings at each risk level: (high, medium, low).
+pub fn counts(findings: &[Finding]) -> (usize, usize, usize) {
+    let mut c = (0, 0, 0);
+    for finding in findings {
+        match finding.risk {
+            Risk::High => c.0 += 1,
+            Risk::Medium => c.1 += 1,
+            Risk::Low => c.2 += 1,
+        }
+    }
+    c
+}
+
+/// A full Markdown report of a scan: the site, when it ran, a summary, then every finding grouped
+/// by risk with where it is, why it matters and the fix. `when` is the date or time as text, so the
+/// report is the caller's to timestamp.
+pub fn report(url: &str, when: &str, findings: &[Finding]) -> String {
+    let (high, medium, low) = counts(findings);
+    let mut out = String::new();
+    out.push_str("# Security scan report\n\n");
+    out.push_str(&format!("- **Site:** {url}\n"));
+    out.push_str(&format!("- **Scanned:** {when}\n"));
+    out.push_str(&format!(
+        "- **Findings:** {} ({high} high, {medium} medium, {low} low)\n\n",
+        findings.len()
+    ));
+    out.push_str(
+        "This is a defensive scan. Nytem sent only ordinary GET requests to pages the site \
+         already serves. It did not send attacks, log in, or try to break in. It reports what a \
+         visitor can already see, so it cannot prove the whole site is safe. For deeper, \
+         attack-style testing, use a dedicated scanner such as OWASP ZAP.\n\n",
+    );
+
+    if findings.is_empty() {
+        out.push_str("## No findings\n\nThis scan found no loopholes in what it checks (security headers, cookies, TLS, version disclosure, directory listing, mixed content, and a few exposed paths).\n");
+        return out;
+    }
+
+    for (risk, heading) in [
+        (Risk::High, "High risk"),
+        (Risk::Medium, "Medium risk"),
+        (Risk::Low, "Low risk"),
+    ] {
+        let group: Vec<&Finding> = findings.iter().filter(|f| f.risk == risk).collect();
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("## {heading}\n\n"));
+        for finding in group {
+            out.push_str(&format!("### {}\n\n", finding.what));
+            out.push_str(&format!("- **Where:** {}\n", finding.at));
+            out.push_str(&format!("- **Why it matters:** {}\n", finding.why));
+            out.push_str(&format!("- **Fix:** {}\n\n", finding.fix));
+        }
+    }
+    out.push_str("---\n\nFix each finding in the site's own code or server settings, then scan again to confirm it is gone.\n");
+    out
+}
+
 /// The scheme and host of a URL, and the URL put back together without a path.
 #[derive(Debug, Clone)]
 struct Origin {
@@ -626,5 +685,41 @@ mod tests {
         let site = Fake::new();
         assert!(scan_site(&site, "ftp://x.example").is_err());
         assert!(scan_site(&site, "not a url").is_err());
+    }
+
+    #[test]
+    fn the_report_lists_every_finding_under_its_risk() {
+        let findings = vec![
+            Finding {
+                risk: Risk::High,
+                at: "https://x.example/.git/HEAD".into(),
+                what: "/.git/HEAD is public".into(),
+                why: "source leak".into(),
+                fix: "deny it".into(),
+            },
+            Finding {
+                risk: Risk::Low,
+                at: "https://x.example".into(),
+                what: "No Referrer-Policy".into(),
+                why: "leaks the URL".into(),
+                fix: "send one".into(),
+            },
+        ];
+        let md = report("https://x.example", "2026-12-28", &findings);
+        assert!(md.contains("# Security scan report"));
+        assert!(md.contains("**Site:** https://x.example"));
+        assert!(md.contains("1 high, 0 medium, 1 low"));
+        assert!(md.contains("## High risk"));
+        assert!(md.contains("### /.git/HEAD is public"));
+        assert!(md.contains("## Low risk"));
+        // No medium findings, so that heading is left out.
+        assert!(!md.contains("## Medium risk"));
+    }
+
+    #[test]
+    fn a_clean_report_says_so() {
+        let md = report("https://good.example", "2026-12-28", &[]);
+        assert!(md.contains("## No findings"));
+        assert!(md.contains("0 high, 0 medium, 0 low"));
     }
 }

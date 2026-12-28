@@ -215,6 +215,9 @@ enum Command {
         /// Skip the "only scan a site you are allowed to test" question.
         #[arg(long)]
         yes: bool,
+        /// Write a full report to a file. With no path, writes nytem-scan-report.md.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "nytem-scan-report.md")]
+        report: Option<PathBuf>,
     },
 
     /// Look for missing or very new packages in a dependency file
@@ -377,7 +380,7 @@ fn main() -> Result<()> {
         Command::CheckDeps { file } => check_deps(&file),
         Command::Checks { root } => run_checks(&root),
         Command::Rules { root } => run_rules(&root),
-        Command::Scan { url, yes } => run_scan(&url, yes),
+        Command::Scan { url, yes, report } => run_scan(&url, yes, report.as_deref()),
         Command::Run { steps } => run_steps(&steps),
         Command::Review { root } => run_review(&root),
         Command::Agent {
@@ -705,7 +708,7 @@ fn run_rules(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_scan(url: &str, yes: bool) -> Result<()> {
+fn run_scan(url: &str, yes: bool, report: Option<&Path>) -> Result<()> {
     use nytem_core::scan::{self, Risk};
     use std::io::{IsTerminal, Write};
 
@@ -730,27 +733,38 @@ fn run_scan(url: &str, yes: bool) -> Result<()> {
     println!("Scanning {url} (safe GET requests only)...");
     let findings = scan::scan_site(&fetch, url).map_err(|e| anyhow::anyhow!(e))?;
 
+    let high_or_medium = findings
+        .iter()
+        .filter(|f| matches!(f.risk, Risk::High | Risk::Medium))
+        .count();
+
     if findings.is_empty() {
         println!();
         println!("No loopholes found by this scan. It checks headers, cookies, TLS and a few");
         println!("exposed paths only, so it cannot prove the whole site is safe.");
-        return Ok(());
-    }
-
-    let mut high_or_medium = 0;
-    for finding in &findings {
-        if matches!(finding.risk, Risk::High | Risk::Medium) {
-            high_or_medium += 1;
+    } else {
+        for finding in &findings {
+            println!();
+            println!("[{}] {}", finding.risk.word(), finding.what);
+            println!("    where: {}", finding.at);
+            println!("    why:   {}", finding.why);
+            println!("    fix:   {}", finding.fix);
         }
         println!();
-        println!("[{}] {}", finding.risk.word(), finding.what);
-        println!("    where: {}", finding.at);
-        println!("    why:   {}", finding.why);
-        println!("    fix:   {}", finding.fix);
+        println!("Summary: {} finding(s).", findings.len());
+        println!("This scan only looks; fix each one in the site's own code or server settings.");
     }
-    println!();
-    println!("Summary: {} finding(s).", findings.len());
-    println!("This scan only looks; fix each one in the site's own code or server settings.");
+
+    // The full report is written whatever the result, so it is kept even when the scan exits 1.
+    if let Some(path) = report {
+        let when = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+        let text = scan::report(url, &when, &findings);
+        std::fs::write(path, text)
+            .with_context(|| format!("could not write the report to {}", path.display()))?;
+        println!();
+        println!("Report written to {}", path.display());
+    }
+
     if high_or_medium > 0 {
         bail!("{high_or_medium} high or medium finding(s).");
     }

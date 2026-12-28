@@ -206,6 +206,10 @@ try:
     code, out = run(["scan", url, "--yes"], root)
     check("scan finds an exposed .git repo", "/.git/HEAD is public" in out, out)
     check("scan fails when it finds high or medium risks", code == 1, out)
+    report_path = os.path.join(root, "scan-report.md")
+    run(["scan", url, "--yes", "--report", report_path], root)
+    report_text = open(report_path).read() if os.path.exists(report_path) else ""
+    check("scan writes a report file", "# Security scan report" in report_text, report_text[:200])
 finally:
     bad.shutdown()
 
